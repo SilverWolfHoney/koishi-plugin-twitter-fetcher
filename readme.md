@@ -157,7 +157,7 @@
 *   非 `file` 模式下，下载和 GIF 转换产生的临时输入、输出文件会在发送元素生成后删除。`file` 模式需要给适配器读取本地文件的时间，因此会延迟清理。
 *   `buffer` 和 `base64` 对大视频不友好，OneBot WebSocket 可能因消息体过大断开。
 *   `file` 模式要求 Koishi 与适配器能访问同一份本地文件路径。
-*   ChatLuna 是可选依赖。未安装 ChatLuna 时，默认的 Google 翻译和其他插件功能不受影响。
+*   ChatLuna 是可选依赖。翻译已适配 ChatLuna v2（`cordis` 架构，`ctx.ai` 流式接口）；未安装 ChatLuna 时，默认的 Google 翻译和其他插件功能不受影响。
 *   话题标签搜索必须使用有效的 `auth_token`。插件会先通过 Puppeteer 打开 `x.com`，在内存中取得搜索所需的 `ct0`。
 *   话题搜索请求复用 Koishi 的 HTTP 服务，因此会继承 Koishi 的代理设置。X 的内部接口和限流规则可能变化，搜索失败只会影响话题订阅，不会影响链接解析和原有用户订阅。
 
@@ -172,6 +172,7 @@
 
 ## 更新日志
 
+*   **v1.1.0（本修改版）**: 适配 ChatLuna v2（cordis）。翻译改用 `ctx.ai.chat().bind()` 流式接口；临时目录改用 `process.cwd()`（v2 下无 `ctx.baseDir`）；代理媒体下载增加 `curl` 回退，兼容 `Response` / `Buffer` / `{ data }` 三种返回形态。
 *   **v2.1.2**: 原文与目标语言相同时自动跳过 Google 翻译和 ChatLuna 翻译，避免重复翻译和额外请求。
 *   **v2.1.1**: 修复部分 ChatLuna 模型返回的换行转义字符和数字型 HTML 实体被原样发送的问题。
 *   **v2.1.0**: 新增话题标签订阅。新增 ChatLuna 翻译服务，可从 ChatLuna 当前加载的模型中选择翻译模型；修复 Google 翻译长文本请求；修复订阅推文因 URL 参数变化重复推送，并隔离不同群的发送失败。

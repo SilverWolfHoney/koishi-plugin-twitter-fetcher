@@ -3,7 +3,7 @@
 - 上游仓库：<https://github.com/WhiteBr1ck/koishi-plugin-twitter-fetcher>
 - 基线版本：`2.1.2`（commit `43f6b26`）
 - 许可证：MIT（与上游一致，见 [LICENSE](./LICENSE)）
-- 本修改版：`@silverwolfhoney/koishi-plugin-twitter-fetcher@1.0.0`
+- 本修改版：`@silverwolfhoney/koishi-plugin-twitter-fetcher@1.1.0`
 
 本修改版保留上游 2.1.2 的全部功能（话题标签订阅、ChatLuna 模型翻译、订阅去重与逐群投递跟踪、Google 翻译分段），
 在此基础上叠加了一批针对国内网络环境与 NapCat/QQ 场景的修复。以下按功能列出。
@@ -84,6 +84,39 @@ proxyApi:  Schema.boolean().default(false)   // API 请求是否也走代理
 - 额外支持 Koishi 的 `translator` 服务（chatluna-translator）：默认（谷歌）路径下若存在该服务则优先使用；
 - 翻译标签按实际来源动态生成：`【翻译】` / `【ChatLuna 翻译】` / `【谷歌翻译】`；
 - 谷歌翻译请求带 `proxyAgent`（`isProxy` 开启时）。
+
+## 9. ChatLuna v2（cordis）适配
+
+**背景**：ChatLuna v2（`cordis` 架构，AI 服务由 `@chatluna/ai-runtime` 提供）移除了 v1 的
+`ctx.chatluna.createChatModel()` / `model.invoke()`，同时 cordis 上下文中不再提供 `ctx.baseDir`。
+翻译、临时目录、代理媒体下载三处需要相应调整，否则在新架构下会静默失效。
+
+**修改**：
+
+- `translateTextWithChatLuna()` 改用 ChatLuna v2 的流式接口：
+
+  ```ts
+  const bound = await ctx.ai.chat(modelName).bind()
+  for await (const part of bound.call({
+    messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
+    system: 'You are a translation engine.',
+  })) {
+    if (part?.type === 'text') raw += part.delta ?? ''
+  }
+  ```
+
+  - 可用性检查改为 `if (!ctx.ai?.chat)`，未检测到 v2 AI 服务时打 warn 并返回 `null`；
+  - 模型回退顺序：`chatlunaModel || ChatLuna 默认模型 || '@chat'`；
+  - 删除 `chatlunaModelRef` / `chatlunaModelName` 模型引用缓存（v2 的 `bind()` 自行管理连接）；
+  - `inject.optional` 补上 `'ai'`，未安装 ChatLuna v2 时插件仍可正常加载，仅翻译不可用。
+- `getTempDir()` 改用 `resolve(process.cwd(), config.tempPath || 'data/temp/twitter-fetcher')`：
+  cordis / ChatLuna v2 的 Koishi 上下文中没有 `ctx.baseDir`，改用进程工作目录。
+- `fetchFileViaProxy()` 增加 **curl 回退**：
+  - 部分 v2 环境下 `ctx.http` 的返回形态不固定（`Response` / `Buffer` / `{ data }` 均出现过），统一归一成 `Buffer`；
+  - http 通道抛错或返回空数据时打 warn，再用
+    `child_process.spawn('curl', ['-sSL', '--max-time', '60', ...(代理 ? ['-x', 代理地址] : []), '-A', 'Mozilla/5.0', url])`
+    重新下载；
+  - 回退路径的返回值结构保持 `{ type, mime, filename, data }`，调用方无需改动。
 
 ## 与上游的兼容性
 

@@ -55,11 +55,25 @@ const checks = [
   ['手动测试不写库', /isNew && !isManualTrigger && successfulGroups > 0/],
   ['测试群组推送只推当前群', /本群（\$\{groupId\}）没有被任何订阅推送/],
   ['_name 注入为 0', null],
+  // ChatLuna v2（cordis）适配
+  ['ChatLuna v2 可用性检查 ctx.ai?.chat', /ctx\.ai\?\.chat/],
+  ['ChatLuna v2 流式调用 ctx.ai.chat().bind()', /ctx\.ai\.chat\(modelName\)\.bind\(\)/],
+  ['ChatLuna v2 模型回退 @chat', /selectedModel \|\| defaultModel \|\| "@chat"/],
+  ['ChatLuna v2 inject.optional 含 ai', /optional: \["console", "ffmpeg", "chatluna", "ai"\]/],
+  ['temp 目录基于 process.cwd()', /process\.cwd\(\), config\.tempPath/],
+  ['curl 媒体回退函数', /function curlDownload\(url\)/],
+  ['curl 回退参数', /"curl", \["-sSL", "--max-time", "60"/],
+  ['curl 失败时回退', /改用 curl 回退/],
 ]
 for (const [name, re] of checks) {
   if (re === null) t(name, (src.match(/__name\(/g) || []).length === 0)
   else t(name, re.test(src))
 }
+console.log('\n=== ChatLuna v2 旧 API 已移除 ===')
+t('不再使用 createChatModel', !/createChatModel/.test(src))
+t('不再使用 model.invoke', !/model\.invoke/.test(src))
+t('不再使用 ctx.baseDir', !/ctx\.baseDir/.test(src))
+t('不再缓存 chatlunaModelRef/chatlunaModelName', !/chatlunaModelRef|chatlunaModelName/.test(src))
 
 console.log(`\n===== ${fail === 0 ? 'ALL PASSED' : fail + ' FAILED'} (pass=${pass}, fail=${fail}) =====`)
 process.exit(fail === 0 ? 0 : 1)

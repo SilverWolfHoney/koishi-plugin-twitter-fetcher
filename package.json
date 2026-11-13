@@ -1,7 +1,7 @@
 {
   "name": "@silverwolfhoney/koishi-plugin-twitter-fetcher",
   "description": "【非官方修改版】基于 koishi-plugin-twitter-fetcher 2.1.2：浏览器优先订阅、代理/限流、合并转发降级等补丁",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "main": "lib/index.js",
   "typings": "lib/index.d.ts",
   "files": [

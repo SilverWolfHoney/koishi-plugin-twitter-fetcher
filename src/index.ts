@@ -3,6 +3,7 @@ import Puppeteer from 'koishi-plugin-puppeteer'
 import { promises as fs } from 'fs'
 import { resolve, join, extname } from 'path'
 import { createHash, randomUUID } from 'crypto'
+import { spawn } from 'child_process'
 import { tmpdir } from 'os'
 import { Scraper, SearchMode, type Tweet } from '@the-convocation/twitter-scraper'
 import type {} from '@koishijs/plugin-console'
@@ -10,7 +11,7 @@ import type {} from '@koishijs/plugin-console'
 export const name = 'twitter-fetcher'
 export const inject = {
   required: ['puppeteer', 'database'],
-  optional: ['console', 'ffmpeg', 'chatluna'],
+  optional: ['console', 'ffmpeg', 'chatluna', 'ai'],
 }
 
 const logger = new Logger(name)
@@ -1341,8 +1342,6 @@ export function apply(ctx: Context, config: Config) {
     })
   })
 
-  let chatlunaModelRef: any
-  let chatlunaModelName = ''
   let hashtagScraper: Scraper | null = null
 
   const createLogStepper = (prefix: string) => {
@@ -1470,31 +1469,20 @@ export function apply(ctx: Context, config: Config) {
   async function translateTextWithChatLuna(text: string, targetLang: string, log?: (message: string) => void): Promise<string | null> {
     if (!text) return null
     const chatluna = (ctx as any).chatluna
-    if (!chatluna?.createChatModel) {
-      logger.warn('[翻译] 已选择 ChatLuna，但未检测到 ChatLuna 服务。请安装并启用 koishi-plugin-chatluna。')
+    if (!(ctx as any).ai?.chat) {
+      logger.warn('[翻译] 已选择 ChatLuna，但未检测到 ChatLuna v2 的 AI 服务（ctx.ai）。请安装并启用 @chatluna/ai-runtime。')
       return null
     }
 
     const selectedModel = config.chatlunaModel === '无' ? '' : config.chatlunaModel
-    const defaultModel = chatluna.config?.defaultModel === '无' ? '' : chatluna.config?.defaultModel
-    const modelName = selectedModel || defaultModel
+    const defaultModel = chatluna?.config?.defaultModel === '无' ? '' : chatluna?.config?.defaultModel
+    const modelName = selectedModel || defaultModel || '@chat'
     if (!modelName) {
       logger.warn('[翻译] 未选择 ChatLuna 模型，并且 ChatLuna 未配置默认模型。')
       return null
     }
 
     try {
-      if (!chatlunaModelRef || chatlunaModelName !== modelName) {
-        log?.(`正在加载 ChatLuna 模型: ${modelName}...`)
-        chatlunaModelRef = await chatluna.createChatModel(modelName)
-        chatlunaModelName = modelName
-      }
-      const model = chatlunaModelRef?.value
-      if (!model) {
-        logger.warn(`[翻译] ChatLuna 模型不存在或尚未初始化: ${modelName}`)
-        return null
-      }
-
       log?.(`调用 ChatLuna 模型翻译: ${modelName}...`)
       const prompt = [
         'You are a translation engine.',
@@ -1506,8 +1494,16 @@ export function apply(ctx: Context, config: Config) {
         '',
         JSON.stringify(text),
       ].join('\n')
-      const response = await model.invoke(prompt)
-      const translatedText = normalizeChatLunaTranslation(getChatLunaMessageText(response?.content))
+      // ChatLuna v2（cordis）：ctx.ai.chat(model).bind().call(...) 返回流式分片
+      const bound = await (ctx as any).ai.chat(modelName).bind()
+      let raw = ''
+      for await (const part of bound.call({
+        messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
+        system: 'You are a translation engine.',
+      })) {
+        if (part?.type === 'text') raw += part.delta ?? ''
+      }
+      const translatedText = normalizeChatLunaTranslation(raw)
       if (!translatedText) {
         logger.warn(`[翻译] ChatLuna 模型返回了空内容: ${modelName}`)
         return null
@@ -1548,7 +1544,8 @@ export function apply(ctx: Context, config: Config) {
   }
 
   async function getTempDir() {
-    const dir = resolve(ctx.baseDir, config.tempPath || 'data/temp/twitter-fetcher')
+    // cordis / ChatLuna v2 下没有 ctx.baseDir，改用进程工作目录
+    const dir = resolve(process.cwd(), config.tempPath || 'data/temp/twitter-fetcher')
     await ensureDir(dir)
     return dir
   }
@@ -1568,15 +1565,53 @@ export function apply(ctx: Context, config: Config) {
     }
     // 注意：Koishi 的 http.file() 内部只透传 timeout，会丢弃 proxyAgent，
     // 导致媒体下载直连 twimg 而失败（实测 1 秒内 ERR），故这里绕过 file() 自行拼返回值。
-    const result = await http(url, {
-      method: 'GET',
-      responseType: 'arraybuffer',
-      timeout: +((options && options.timeout) || 0) || undefined,
-      proxyAgent: options.proxyAgent,
+    // ChatLuna v2 / cordis 环境下 ctx.http 的返回形态不固定（Response / Buffer / { data } 都出现过），
+    // 统一归一成 Buffer，空结果或异常时再走 curl 回退。
+    const timeout = +((options && options.timeout) || 0) || undefined
+    let type: string | null = null
+    try {
+      const result = await http(url, {
+        method: 'GET',
+        responseType: 'arraybuffer',
+        timeout,
+        proxyAgent: options.proxyAgent,
+      })
+      let buf: Buffer = Buffer.alloc(0)
+      if (result && typeof result.arrayBuffer === 'function' && result.headers && typeof result.headers.get === 'function') {
+        type = result.headers.get('content-type')
+        buf = toBuffer(await result.arrayBuffer())
+      } else if (Buffer.isBuffer(result) || result instanceof ArrayBuffer || ArrayBuffer.isView(result)) {
+        buf = toBuffer(result)
+      } else if (result && result.data !== undefined) {
+        type = result.headers && typeof result.headers.get === 'function' ? result.headers.get('content-type') : null
+        buf = toBuffer(result.data)
+      }
+      if (buf.length === 0) {
+        logger.warn(`[媒体] http 返回结构异常: ctor=${result?.constructor?.name}, keys=${Object.keys(result || {}).slice(0, 6).join(',')}`)
+      } else {
+        const match = url.match(/.+\/([^/?]*)(?=\?)?/)
+        return { type, mime: type, filename: match ? match[1] : undefined, data: buf }
+      }
+      logger.warn(`[媒体] http 通道下载为空, 改用 curl 回退: ${url}`)
+    } catch (error) {
+      logger.warn(`[媒体] http 通道下载失败, 改用 curl 回退: ${url} -> ${(error as Error)?.message}`)
+    }
+    const data = await curlDownload(url)
+    if (!data || !data.length) throw new Error('curl 下载仍为空: ' + url)
+    return { type, mime: null, filename: undefined, data }
+  }
+
+  // 部分 v2 环境下 undici 的 proxyAgent 媒体下载会失败，用系统 curl 兜底（复用同一个代理地址）
+  function curlDownload(url: string) {
+    return new Promise<Buffer | null>((resolve) => {
+      const proxy = tfProxyUrl ? ['-x', tfProxyUrl.replace(/^https?:\/\//, 'http://')] : []
+      const child = spawn('curl', ['-sSL', '--max-time', '60', ...proxy, '-A', 'Mozilla/5.0', url])
+      const chunks: Buffer[] = []
+      let size = 0
+      child.stdout.on('data', (chunk) => { chunks.push(chunk); size += chunk.length })
+      child.on('error', () => resolve(null))
+      child.on('close', (code) => resolve(code === 0 && size > 0 ? Buffer.concat(chunks) : null))
     })
-    const type = result.headers.get('content-type')
-    const match = result.url && result.url.match(/.+\/([^/?]*)(?=\?)?/)
-    return { type, mime: type, filename: match ? match[1] : undefined, data: result.data }
   }
 
   async function probeRemoteSize(url: string): Promise<number | null> {
