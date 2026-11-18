@@ -118,6 +118,14 @@ proxyApi:  Schema.boolean().default(false)   // API 请求是否也走代理
     重新下载；
   - 回退路径的返回值结构保持 `{ type, mime, filename, data }`，调用方无需改动。
 
+## 1.1.1 补丁（话题标签搜索修复）
+
+- **根因一：root 下 chromium 起不来**。`koishi-plugin-puppeteer` 未传 `--no-sandbox` 时，root 环境直接启动失败，`ctx.puppeteer.page()` 抛 `Cannot read properties of undefined (reading 'newPage')`。话题搜索改用插件自己的浏览器实例（`getBrowser()`），走代理并复用其 `--no-sandbox` 与 `--ignore-certificate-errors` 参数；部署时若没有配代理，仍需给 `koishi-plugin-puppeteer` 补上 `args: [--no-sandbox, --disable-setuid-sandbox]`。
+- **根因二：搜索请求绕过代理**。话题搜索的 GraphQL 请求原先直连 `api.x.com`，在国内网络下必然失败；现在统一走插件配置的代理。
+- **根因三：平台 http 层拿不到响应体**。经 `ctx.http` 转发时返回空 body，`JSON.parse` 报 `Unexpected end of JSON input`。改为用 `undici` 的 `ProxyAgent`（`proxyTls/requestTls.rejectUnauthorized = false`，兼容自签证书代理）直发请求，未配代理时退回 `ctx.http`。
+- **根因四：清理临时目录误删在用 profile**。`cleanupChromeProfiles` 按 mtime 判断，可能删掉正在运行的 chromium 的 `puppeteer_dev_chrome_profile-*` 目录，导致浏览器假死、`page()` 永远排队。现在会先扫描 `/proc` 跳过正在使用的目录（仅 Linux）。
+- 构建脚本新增 `--external:undici`。
+
 ## 与上游的兼容性
 
 - 配置项只增不减，上游已有配置可原样迁移；

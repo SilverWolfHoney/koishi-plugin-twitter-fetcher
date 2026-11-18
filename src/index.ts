@@ -717,9 +717,26 @@ async function cleanupChromeProfiles(log?: (message: string, isWarning?: boolean
   try {
     const dir = tmpdir()
     const dirs = await fs.readdir(dir)
+    // 正在被 chromium 使用的 profile 不能删，否则浏览器会卡死
+    const inUse = new Set<string>()
+    if (process.platform === 'linux') {
+      try {
+        const pids = await fs.readdir('/proc')
+        for (const pid of pids) {
+          if (!/^\d+$/.test(pid)) continue
+          try {
+            const cmd = await fs.readFile(`/proc/${pid}/cmdline`, 'utf8')
+            for (const match of cmd.matchAll(/puppeteer_dev_chrome_(?:profile|pipe)-[A-Za-z0-9]+/g)) {
+              inUse.add(match[0])
+            }
+          } catch {}
+        }
+      } catch {}
+    }
     let removed = 0
     for (const name of dirs) {
       if (!/^puppeteer_dev_chrome_(profile|pipe)-/.test(name)) continue
+      if (inUse.has(name)) continue
       const full = join(dir, name)
       try {
         const stat = await fs.stat(full)
@@ -733,7 +750,28 @@ async function cleanupChromeProfiles(log?: (message: string, isWarning?: boolean
   } catch {}
 }
 
-function createKoishiFetch(ctx: Context): typeof fetch {
+async function createProxyDispatcher(proxyUrl?: string) {
+  if (!proxyUrl) return null
+  try {
+    const undici: any = await import('undici')
+    return new undici.ProxyAgent({
+      uri: proxyUrl,
+      // 自签证书代理，必须关掉校验
+      proxyTls: { rejectUnauthorized: false },
+      requestTls: { rejectUnauthorized: false },
+    })
+  } catch (error) {
+    logger.warn(`[搜索] 代理初始化失败, 将直连: ${error instanceof Error ? error.message : error}`)
+    return null
+  }
+}
+
+function createKoishiFetch(ctx: Context, proxyUrl?: string): typeof fetch {
+  let dispatcherPromise: Promise<any> | null = null
+  const getDispatcher = () => {
+    if (!dispatcherPromise) dispatcherPromise = createProxyDispatcher(proxyUrl)
+    return dispatcherPromise
+  }
   return (async (input: URL | RequestInfo, init?: RequestInit) => {
     const sourceRequest = input instanceof Request ? input : null
     const url = sourceRequest?.url || input.toString()
@@ -742,6 +780,20 @@ function createKoishiFetch(ctx: Context): typeof fetch {
     const method = init?.method || sourceRequest?.method || 'GET'
     let body = init?.body
     if (body === undefined && sourceRequest?.body) body = await sourceRequest.arrayBuffer()
+
+    const dispatcher = await getDispatcher()
+    if (dispatcher) {
+      // 走自己的 ProxyAgent：ctx.http 层会丢掉 csrf 头, 导致搜索接口返回空响应
+      const undici: any = await import('undici')
+      return undici.fetch(url, {
+        method,
+        headers,
+        body: body as any,
+        redirect: init?.redirect || sourceRequest?.redirect,
+        signal: init?.signal || sourceRequest?.signal,
+        dispatcher,
+      })
+    }
 
     const response = await ctx.http(url, {
       method: method as any,
@@ -1399,7 +1451,7 @@ export function apply(ctx: Context, config: Config) {
       throw new Error('话题搜索需要 Twitter/X auth_token，请先填写 cookie 配置。')
     }
 
-    const page = await ctx.puppeteer.page()
+    const page = await getBrowser().page()
     try {
       await page.setCookie({
         name: 'auth_token',
@@ -1417,7 +1469,7 @@ export function apply(ctx: Context, config: Config) {
         throw new Error('未能从 X 浏览器会话取得 auth_token 和 ct0，无法执行话题搜索。请确认 cookie 有效且 Puppeteer 可以正常访问 x.com。')
       }
 
-      const scraper = new Scraper({ fetch: createKoishiFetch(ctx) })
+      const scraper = new Scraper({ fetch: createKoishiFetch(ctx, tfProxyUrl) })
       await scraper.setCookies(sessionCookies.map(cookie => {
         const attributes = [
           `${cookie.name}=${cookie.value}`,
