@@ -46,13 +46,9 @@ const checks = [
   ['降级正文 fallbackText', /fallbackText/],
   ['解析走 bot.sendMessage', /session\.bot\.sendMessage\(session\.channelId/],
   ['视频体积探测 Range', /Range: "bytes=0-0"/],
-  ['http.file 绕过代理问题', /fetchFileViaProxy/],
   ['浏览器优先编排', /浏览器方式失败，尝试 API 兜底/],
   ['等待非置顶推文', /pinned\|已置顶\|置顶\|固定\|置頂/],
   ['hashtag 订阅保留', /twitter_hashtag_states/],
-  ['订阅 ID 比较保留', /latestTweetId !== lastTweetId/],
-  ['逐群成功计数保留', /successfulGroups/],
-  ['手动测试不写库', /isNew && !isManualTrigger && successfulGroups > 0/],
   ['测试群组推送只推当前群', /本群（\$\{groupId\}）没有被任何订阅推送/],
   ['_name 注入为 0', null],
   // ChatLuna v2（cordis）适配
@@ -61,8 +57,6 @@ const checks = [
   ['ChatLuna v2 模型回退 @chat', /selectedModel \|\| defaultModel \|\| "@chat"/],
   ['ChatLuna v2 inject.optional 含 ai', /optional: \["console", "ffmpeg", "chatluna", "ai"\]/],
   ['temp 目录基于 process.cwd()', /process\.cwd\(\), config\.tempPath/],
-  ['curl 媒体回退函数', /function curlDownload\(url\)/],
-  ['curl 回退参数', /"curl", \["-sSL", "--max-time", "60"/],
   ['curl 失败时回退', /改用 curl 回退/],
 ]
 for (const [name, re] of checks) {

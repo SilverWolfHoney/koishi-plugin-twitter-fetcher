@@ -8,5 +8,5 @@ import type { ComputedRef } from 'vue'
 import TwitterConfigNav from './components/TwitterConfigNav.vue'
 
 const pluginName = inject<ComputedRef<string>>('plugin:name')
-const isOwn = computed(() => pluginName?.value === 'koishi-plugin-twitter-fetcher')
+const isOwn = computed(() => ['@silverwolfhoney/koishi-plugin-twitter-fetcher', '@silverwolfhoney/twitter-fetcher'].includes(pluginName?.value ?? ''))
 </script>

@@ -253,7 +253,10 @@ window.addEventListener('mouseup', endMove)
 window.addEventListener('touchmove', onMousemove)
 window.addEventListener('touchend', endMove)
 
-watch(() => current?.value?.config, () => setTimeout(initObserver, 800), { immediate: true, deep: true })
+watch(() => current?.value?.config, (_, __, onCleanup) => {
+  const timer = setTimeout(initObserver, 800)
+  onCleanup(() => clearTimeout(timer))
+}, { immediate: true, deep: true })
 
 onUnmounted(() => {
   window.removeEventListener('mousemove', onMousemove)
