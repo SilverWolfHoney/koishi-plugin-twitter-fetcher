@@ -17,15 +17,17 @@
 
 ## 升级注意事项
 
-- 媒体下载兼容 Koishi 和 ChatLuna v2。直连与代理都支持原生 Response，无需为下载图片专门开启代理。使用 buffer 和 base64 时直接读取内存中的媒体。
+- 媒体下载兼容 Koishi 和 ChatLuna v2。直连与代理都支持原生 Response。使用 buffer 和 base64 时直接读取内存中的媒体。
 - 用户订阅按机器人、用户名、群和筛选条件分开记录。首次检查沿用旧用户名记录，无需手动迁移。每轮仍只检查最新一条，失败群下轮重试时若已有更新，将处理最新帖。
 - 解析或全部媒体下载失败时，自动任务保留上次进度。部分媒体失败时保留可发送内容并提示。合并转发超时仍按可能已送达处理，避免重复发送。
 - 自签 HTTPS 代理优先使用受信任的证书。新增的 `allowInsecureProxy` 默认关闭，若显式启用，专用 Chromium 会忽略所有证书错误，话题搜索会跳过代理证书验证。该选项不影响系统 curl 和 Koishi HTTP 的证书设置。
+- 开启 `isProxy` 后，插件默认让推文 API、备用 API、媒体、媒体大小探测、话题搜索和谷歌翻译共用插件独享的 HTTP(S) 代理。`proxyApi` 默认开启，显式设为 `false` 时 API 继续使用宿主 HTTP。插件不会改写系统代理或其他插件的请求。
 
 ## 功能特性
 
 *   **双模工作**: 同时支持链接实时解析和用户后台订阅。
 *   **双来源获取**: 推文文本和媒体都可分别选择 API 或浏览器获取。
+*   **API 内容归一化**: 统一兼容 vxTwitter 和 fxTwitter 的普通推文、Note Tweet、X Article、引用推文和媒体变体。主来源明确缺正文、媒体或引用内容时才请求另一个来源，并保留已取得的内容。
 *   **浏览器可见文本**: 浏览器模式会读取 X 页面上的可见推文文本，适合需要页面翻译结果的场景。
 *   **原图策略**: 浏览器媒体模式下，启用原图后会把 `pbs.twimg.com/media` 图片地址改为 `name=orig`。
 *   **真 GIF 可选**: 可将 Twitter 动图从 MP4 转为真正的 GIF，需启用 `koishi-plugin-ffmpeg` 服务。
@@ -40,7 +42,7 @@
 ## 安装
 
 1.  从 Koishi 插件市场搜索并安装 `@silverwolfhoney/koishi-plugin-twitter-fetcher`（市场里显示为 `@silverwolfhoney/twitter-fetcher`；上游原版是 `koishi-plugin-twitter-fetcher`）。
-2.  安装并启用 `puppeteer` 和 `database` 服务。
+2.  安装并启用 `database` 服务。纯 API 链接解析不需要 `puppeteer`。选择浏览器抓取、截图、用户订阅浏览器优先或话题搜索时，再安装并启用 `koishi-plugin-puppeteer`。
 3.  若要使用真 GIF 模式，请安装并启用 `koishi-plugin-ffmpeg`。
 4.  若要使用 ChatLuna 模型翻译，请安装并启用 `koishi-plugin-chatluna` 以及至少一个模型适配器，并确保 ChatLuna 中已有可用模型。
 
@@ -166,7 +168,7 @@
 *   `file` 模式要求 Koishi 与适配器能访问同一份本地文件路径。
 *   ChatLuna 是可选依赖。翻译已适配 ChatLuna v2（`cordis` 架构，`ctx.ai` 流式接口）；未安装 ChatLuna 时，默认的 Google 翻译和其他插件功能不受影响。
 *   话题标签搜索必须使用有效的 `auth_token`。插件会先通过 Puppeteer 打开 `x.com`，在内存中取得搜索所需的 `ct0`。
-*   话题搜索请求复用 Koishi 的 HTTP 服务，因此会继承 Koishi 的代理设置。X 的内部接口和限流规则可能变化，搜索失败只会影响话题订阅，不会影响链接解析和原有用户订阅。
+*   话题搜索启用 `isProxy` 时使用插件独享的 HTTP(S) 代理，否则使用宿主 HTTP 服务。X 的内部接口和限流规则可能变化，搜索失败只会影响话题订阅，不会影响链接解析和原有用户订阅。
 
 ##  致谢
 

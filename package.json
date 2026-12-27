@@ -52,10 +52,10 @@
     },
     "service": {
       "required": [
-        "puppeteer",
         "database"
       ],
       "optional": [
+        "puppeteer",
         "console",
         "ffmpeg",
         "chatluna"
@@ -66,7 +66,7 @@
     "build": "esbuild src/index.ts --bundle --platform=node --format=cjs --target=node18 --charset=utf8 --external:koishi --external:koishi-plugin-puppeteer --external:@koishijs/plugin-console --external:koishi-plugin-chatluna/* --external:@the-convocation/twitter-scraper --external:puppeteer-core --external:puppeteer-finder --external:undici --outfile=lib/index.js && tsc --emitDeclarationOnly",
     "build:client": "node -e \"import('@koishijs/client/lib').then(({ build }) => build(process.cwd()))\"",
     "prepack": "npm run build && npm run build:client",
-    "test:patch": "node tests/verify-subscription-and-forward.js lib/index.js && node tests/verify-media-and-static.js lib/index.js && node --test tests/runtime.test.cjs"
+    "test:patch": "node tests/verify-subscription-and-forward.js lib/index.js && node tests/verify-media-and-static.js lib/index.js && node --test tests/runtime.test.cjs tests/optional-browser.test.cjs tests/tweet-api.test.cjs tests/http.test.cjs"
   },
   "dependencies": {
     "@the-convocation/twitter-scraper": "0.22.3",
@@ -77,6 +77,7 @@
     "@koishijs/plugin-console": "^5.30.0",
     "@types/node": "^22.0.0",
     "esbuild": "^0.28.2",
+    "koishi-plugin-puppeteer": "^3.9.0",
     "typescript": "^5.9.3",
     "yml-register": "^1.2.5"
   },
@@ -88,6 +89,9 @@
       "optional": true
     },
     "koishi-plugin-ffmpeg": {
+      "optional": true
+    },
+    "koishi-plugin-puppeteer": {
       "optional": true
     }
   }

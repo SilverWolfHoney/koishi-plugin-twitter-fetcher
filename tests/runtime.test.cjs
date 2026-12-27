@@ -83,8 +83,11 @@ for (const [name, response] of Object.entries({
   })
 }
 
-test('fxTwitter video-only list, proxy and size cap without Content-Length', async () => {
-  const s = setup({ apiProvider: 'fxtwitter', isProxy: true, maxVideoMB: 1 })
+test('fxTwitter video-only list and size cap without Content-Length', async () => {
+  // The dedicated undici dispatcher is intentionally not mocked here. Proxy
+  // transport is covered by the server integration test, while this test
+  // exercises the media parser without an external network dependency.
+  const s = setup({ apiProvider: 'fxtwitter', isProxy: false, proxyApi: false, maxVideoMB: 1 })
   s.api = { tweet: { text: 'video', media: { videos: [{ type: 'video', url: 'https://video.twimg.com/demo.mp4' }] } } }
   let size = 10
   const proxies = []
@@ -93,7 +96,7 @@ test('fxTwitter video-only list, proxy and size cap without Content-Length', asy
     return new Response(Buffer.alloc(size), { headers: { 'content-type': 'video/mp4' } })
   }
   await s.parse()
-  assert.deepEqual(proxies, ['http://127.0.0.1:7890', 'http://127.0.0.1:7890'])
+  assert.deepEqual(proxies, [undefined, undefined])
   assert.match(s.sent[0].message, /<video/)
   size = 1024 * 1024 + 1
   await s.parse()

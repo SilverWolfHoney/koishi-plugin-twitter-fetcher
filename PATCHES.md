@@ -1,5 +1,12 @@
 # 修改记录（相对上游 `koishi-plugin-twitter-fetcher` 2.1.2）
 
+## API 完整性与独享代理重构（未发布）
+
+- 抽出 `src/tweet-api.ts`，统一归一化 vxTwitter 和 fxTwitter 的普通推文、Note Tweet、X Article、引用推文及图片、视频和动图变体。只在主来源明确缺少正文、媒体或引用内容时查询另一个来源，失败时保留主来源已有内容并在消息中说明缺失项。
+- 抽出 `src/http.ts`。开启 `isProxy` 时由插件自己的 undici `ProxyAgent` 负责 API、备用 API、媒体、大小探测、搜索和翻译，避免旧版 Koishi 忽略 `proxyAgent` 配置后静默直连。关闭 `proxyApi` 仍可让 API 走宿主 HTTP，媒体在启用插件代理时始终走独享代理。
+- 将 Puppeteer 改为可选服务。纯 API 链接解析、正文和媒体发送不再因为实例没有 Puppeteer 而停用。显式浏览器功能仍给出清晰的服务缺失提示。
+- 增加原始链接、作者时间、引用帖子及媒体的配置和输出，并补充归一化、代理、可选浏览器和旧宿主兼容测试。
+
 - 上游仓库：<https://github.com/WhiteBr1ck/koishi-plugin-twitter-fetcher>
 - 基线版本：`2.1.2`（commit `43f6b26`）
 - 许可证：MIT（与上游一致，见 [LICENSE](./LICENSE)）

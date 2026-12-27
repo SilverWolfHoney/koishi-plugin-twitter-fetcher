@@ -11,8 +11,8 @@ const g = (re, name) => {
 }
 
 const isMediaTweetBody = g(/function isMediaTweet\(tweet\) \{([\s\S]*?)\n\}/, 'isMediaTweet')
-const apiBody = g(/async function getLatestTweetUrlByApi\(ctx, username, excludeRetweets, filterMode, log, proxyUrl\) \{([\s\S]*?)\n\}\n/, 'getLatestTweetUrlByApi')
-const orchBody = g(/async function getLatestTweetUrl\(ctx, puppeteer, username, cookie, excludeRetweets, filterMode, log, proxyUrl\) \{([\s\S]*?)\n\}\n/, 'getLatestTweetUrl')
+const apiBody = g(/async function getLatestTweetUrlByApi\(ctx, username, excludeRetweets, filterMode, log, proxyFetch\) \{([\s\S]*?)\n\}\n/, 'getLatestTweetUrlByApi')
+const orchBody = g(/async function getLatestTweetUrl\(ctx, puppeteer, username, cookie, excludeRetweets, filterMode, log, proxyFetch\) \{([\s\S]*?)\n\}\n/, 'getLatestTweetUrl')
 const fallbackBody = g(/function buildFallbackForwardBody\(textBody, mediaCount\) \{([\s\S]*?)\n  \}/, 'buildFallbackForwardBody')
 const sendBody = g(/async function sendProcessedTweet\(send, result\) \{([\s\S]*?)\n  \}/, 'sendProcessedTweet')
 const noticeLit = g(/const MEDIA_DROPPED_NOTICE = ("(?:[^"\\]|\\.)*");/, 'MEDIA_DROPPED_NOTICE')
@@ -26,9 +26,10 @@ function makeFactory(browserImpl) {
     var state = { cooldown: () => TRANS_API_COOLDOWN_UNTIL, set: (v) => { TRANS_API_COOLDOWN_UNTIL = v; } };
     function proxyHttpOptions(p) { return p ? { proxyAgent: p } : {}; }
     function isMediaTweet(tweet) {${isMediaTweetBody}}
-    async function getLatestTweetUrlByApi(ctx, username, excludeRetweets, filterMode, log, proxyUrl) {${apiBody}}
+    async function requestText(ctx, url, proxyFetch) { return ctx.http.extend({}).get(url, { responseType: 'text', ...(proxyFetch ? { proxyAgent: proxyFetch } : {}) }); }
+    async function getLatestTweetUrlByApi(ctx, username, excludeRetweets, filterMode, log, proxyFetch) {${apiBody}}
     var getLatestTweetUrlByPuppeteer = browserImpl;
-    async function getLatestTweetUrl(ctx, puppeteer, username, cookie, excludeRetweets, filterMode, log, proxyUrl) {${orchBody}}
+    async function getLatestTweetUrl(ctx, puppeteer, username, cookie, excludeRetweets, filterMode, log, proxyFetch) {${orchBody}}
     var MEDIA_DROPPED_NOTICE = ${noticeLit};
     function buildFallbackForwardBody(textBody, mediaCount) {${fallbackBody}}
     async function sendProcessedTweet(send, result) {${sendBody}}
