@@ -1,11 +1,18 @@
 # 修改记录（相对上游 `koishi-plugin-twitter-fetcher` 2.1.2）
 
-## 可选推文卡片（未发布）
+## 可选推文卡片（1.2.0）
 
 - 新增手动解析 `textMode` 和订阅 `sub_textMode`，两者均默认使用文字。可始终输出 PNG 卡片，也可以只在正文、译文和引用合计达到 `cardThreshold` 时转成卡片。
 - 本地 Canvas 按实际字宽绘制原文、译文、引用和作者信息。头像仅允许 Twitter 头像 CDN，沿用插件媒体代理并限制下载时间、大小和解码尺寸。缺少渲染依赖或正文过长时回退到分段文字。
 - 新增可选的 fxTwitter 随帖译文。只展示 API 提供的译文，翻译请求失败时保留获取原文的普通 API 路径。
 - QQ 合并转发中的卡片、链接、原图和视频分别成节点。保留单独发送媒体、平台拒绝降级和超时不重复发送的行为。
+
+## 稳定性与 X 热榜（1.2.0）
+
+- 统一处理 `\\n`、`\\r\\n`、`\\r`、`\\v`、`\\f`、NEL、Unicode 行分隔符和段落分隔符。之前 Canvas 的 `measureText()` 只返回最长行宽度，正文内的 U+2028 会让下一段复用上一条基线，造成截图中的叠字。现在排版前由分页器拆分硬换行，并新增回归样例覆盖真实 NFT_Chen 推文。
+- 普通 API 解析移除硬依赖。Puppeteer、Canvas、Canvas 相关字体和数据库都按功能懒加载。新增 90 秒、64 条上限的成功响应缓存、同键在途请求合并、媒体和卡片请求合并以及按 Retry-After 的来源冷却。残缺、错误和超大响应不进入成功缓存。
+- 链接解析接受 x.com、twitter.com、移动端链接、FxTwitter/VxTwitter 包装链接和 i/web/status，统一为安全的状态路径。
+- 新增 `X热榜`、`X热榜订阅 HH:mm` 和 `X热榜退订`。使用实测可用的 FxTwitter v2 `/2/trends`，公共缓存每小时最多一次，跨重载保留最近两次成功快照。接口返回空排名时不伪造官方排名，变化只在两个快照具有相同排名语义时计算。定时发送按会话保存，群聊修改需要管理员权限，发送前持久化每日 claim，超时不重复发送。
 
 ## API 完整性与独享代理重构（未发布）
 
@@ -17,7 +24,7 @@
 - 上游仓库：<https://github.com/WhiteBr1ck/koishi-plugin-twitter-fetcher>
 - 基线版本：`2.1.2`（commit `43f6b26`）
 - 许可证：MIT（与上游一致，见 [LICENSE](./LICENSE)）
-- 本修改版：`@silverwolfhoney/koishi-plugin-twitter-fetcher@1.1.3`
+- 本修改版：`@silverwolfhoney/koishi-plugin-twitter-fetcher@1.2.0`
 
 本修改版保留上游 2.1.2 的全部功能（话题标签订阅、ChatLuna 模型翻译、订阅去重与逐群投递跟踪、Google 翻译分段），
 在此基础上叠加了一批针对国内网络环境与 NapCat/QQ 场景的修复。以下按功能列出。

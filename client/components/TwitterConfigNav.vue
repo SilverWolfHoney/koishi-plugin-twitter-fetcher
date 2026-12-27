@@ -76,6 +76,7 @@ const staticItems = [
   { id: 'fetch', label: '获取方式设置', keys: ['tweetFetchMode', 'mediaFetchMode'] },
   { id: 'files', label: '文件发送设置', keys: ['separateMediaSend', 'imageTransferMode', 'videoTransferMode', 'gifMode'] },
   { id: 'subscription', label: '订阅设置', keys: ['enableSubscription', 'platform', 'subscriptions', 'hashtagSubscriptions'] },
+  { id: 'trends', label: 'X 热榜设置', keys: ['enableTrends', 'trendsCount', 'trendsTimezone'] },
   { id: 'debug', label: '调试设置', keys: ['logDetails'] },
 ]
 

@@ -13,6 +13,8 @@ import { coalesce, createTweetReader, retryDelay } from './tweet-client'
 import type { ApiProvider, MediaType, TweetData, TweetMedia } from './tweet-api'
 import { shouldRender, splitText, type TextMode, type CardContent } from './card-layout'
 import { createCardRenderer } from './tweet-card'
+import { registerTrends } from './trend-delivery'
+import { TRENDS_URL } from './trends'
 
 export const name = 'twitter-fetcher'
 export const inject = {
@@ -51,6 +53,9 @@ interface BaseConfig {
   textMode: TextMode
   cardThreshold: number
   tweetCacheSeconds: number
+  enableTrends: boolean
+  trendsCount: number
+  trendsTimezone: string
   sendMedia: boolean
   downloadOriginalImage: boolean
   cookie: string
@@ -292,6 +297,12 @@ export const Config: Schema<Config> = Schema.intersect([
       })).role('twitter-hashtag-subscriptions').description('话题标签订阅。首次启用只记录当前最新推文，不补发历史内容。'),
     }),
   ]),
+
+  Schema.object({
+    enableTrends: Schema.boolean().description('启用 X 热榜查询及自愿订阅。首次使用后每小时共享一次刷新，默认不推送。').default(true),
+    trendsCount: Schema.number().min(1).max(20).step(1).default(10).description('查询和每日推送默认显示的条数，实际条数由接口决定。'),
+    trendsTimezone: Schema.string().default('Asia/Shanghai').description('榜单时间和每日推送使用的 IANA 时区，例如 Asia/Shanghai 或 Europe/London。'),
+  }).description('X 热榜设置'),
 
   Schema.object({
     logDetails: Schema.boolean().description('是否在控制台输出详细的调试日志。').default(false),
@@ -1277,6 +1288,12 @@ export function apply(ctx: Context, config: Config) {
   const pluginFetch = createKoishiFetch(ctx, proxy, config.allowInsecureProxy)
   const proxyFetch = proxy ? pluginFetch : undefined
   const apiFetch = config.proxyApi === false ? undefined : proxyFetch
+  if (config.enableTrends) registerTrends(ctx, {
+    zone: config.trendsTimezone,
+    limit: config.trendsCount,
+    request: signal => requestText(ctx, TRENDS_URL, apiFetch, undefined, signal),
+    warn: message => logger.warn('[热榜] ' + message),
+  })
   const readTweet = createTweetReader(url => requestText(ctx, url, apiFetch), config.tweetCacheSeconds * 1000)
   const sharedDownload = coalesce<{ data: Buffer, mime: string }>()
   const sharedCard = coalesce<Buffer[]>()

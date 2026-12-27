@@ -12,7 +12,7 @@
 >
 > 完整改动与背景见 [PATCHES.md](./PATCHES.md)。需要上游原版请安装 `koishi-plugin-twitter-fetcher`。
 
-一个 Twitter/X 内容获取与订阅插件。支持链接实时解析、用户订阅推送、截图、文本、图片、视频。
+一个 Twitter/X 内容获取与订阅插件。支持链接实时解析、用户订阅推送、截图、文本、图片、视频和 X 热榜。
 
 
 ## 升级注意事项
@@ -22,6 +22,7 @@
 - 解析或全部媒体下载失败时，自动任务保留上次进度。部分媒体失败时保留可发送内容并提示。合并转发超时仍按可能已送达处理，避免重复发送。
 - 自签 HTTPS 代理优先使用受信任的证书。新增的 `allowInsecureProxy` 默认关闭，若显式启用，专用 Chromium 会忽略所有证书错误，话题搜索会跳过代理证书验证。该选项不影响系统 curl 和 Koishi HTTP 的证书设置。
 - 开启 `isProxy` 后，插件默认让推文 API、备用 API、媒体、媒体大小探测、话题搜索和谷歌翻译共用插件独享的 HTTP(S) 代理。`proxyApi` 默认开启，显式设为 `false` 时 API 继续使用宿主 HTTP。插件不会改写系统代理或其他插件的请求。
+- 普通 API 解析不依赖 database、Puppeteer、浏览器或 Canvas。启用用户/话题订阅后需要 database，启用截图、浏览器取数或话题搜索后需要 Puppeteer。
 
 ## 功能特性
 
@@ -83,7 +84,7 @@ translationProvider: fxtwitter
 
 *   **`showScreenshot`**: 是否发送推文截图。默认 `true`。
 *   **`sendText`**: 是否发送提取的推文文本。默认 `true`。
-*   **`textMode`** 可选 `text`（默认）、`image`（正文图片卡片）、`auto`（仅长文转图片）。
+*   **`textMode`** 可选 `text`（纯文字）、`image`（正文图片卡片）、`auto`（默认，仅长文转图片）。
 *   **`cardThreshold`** 在 `auto` 下，原文、译文和引用正文的合计长度达到该值时转成图片。默认 `600`，手动与订阅共用。
 *   **`sendMedia`**: 是否发送推文中的图片和视频。默认 `true`。
 *   **`downloadOriginalImage`**: 是否下载原图。API 模式会继续使用原来的原图规则；浏览器媒体模式会把 `pbs.twimg.com/media` 图片地址改为 `name=orig`。默认 `false`。
@@ -103,7 +104,35 @@ translationProvider: fxtwitter
 *   **`sub_downloadOriginalImage`**: 推送时是否下载原图。默认 `false`。
 *   **`sub_useForward`**: 推送时是否使用合并转发。默认 `false`。
 
-### 3. 翻译设置
+### 3. X 热榜设置
+
+插件使用 FxTwitter v2 的 `/2/trends?type=trending&count=20`。查询和所有订阅共用一份内存与数据库缓存，首次查询后每小时最多刷新一次。接口返回 `rank: null` 时会明确显示“按返回顺序排列”，不会伪造官方排名。
+
+* **`enableTrends`** 提供 `X热榜`、`X热榜订阅` 和 `X热榜退订`，默认 `true`，不会自动推送。
+* **`trendsCount`** 默认显示 10 条，可设置 1–20 条。
+* **`trendsTimezone`** 默认 `Asia/Shanghai`。订阅格式为 `X热榜订阅 08:30`，每天只推送一次。群聊仅群主、管理员或机器人管理员可修改。
+
+示例
+
+    X热榜
+    X热榜 5
+    X热榜订阅 08:30
+    X热榜退订
+
+热榜只显示名称、接口顺序或排名、最近成功获取时间和两次成功快照之间的变化。不会为每个热词请求推文详情，也不会调用 AI。接口失败时保留最后一次有效榜单。
+
+### 字体和图片卡片依赖
+
+图片卡片是可选功能。新安装默认 `textMode: auto`，短帖仍发送文字，达到 `cardThreshold` 的长帖才绘制 PNG。始终输出卡片可设 `textMode: image`。卡片使用 `@napi-rs/canvas` 和 `image-size`，不需要 Puppeteer。
+
+Linux 服务器建议安装 Noto Sans CJK 和 Noto Color Emoji。Alibaba Cloud Linux 示例
+
+    sudo dnf install google-noto-sans-cjk-fonts google-noto-emoji-color-fonts
+    fc-cache -f
+
+没有 Canvas、中文字体或正文超出 12 页上限时，插件自动回退到分段文字，原图和视频仍会发送。卡片里的网址不可点击，保留 `parse_showLink` 或 `sub_showLink` 可发送原帖链接。翻译失败不会阻塞原文。发送超时不会重发，因为平台可能已经收到了第一条。
+
+### 4. 翻译设置
 
 *   **`translationProvider`**: 翻译服务。默认 `google`。
     *   **`fxtwitter`** 请求 fxTwitter 随帖译文。搭配 `apiProvider: fxtwitter` 时复用同一份 API 响应。选择其他来源时会额外查询 fxTwitter。没有匹配目标语言的译文时保留原文，不会再调用其他翻译服务。
@@ -116,9 +145,9 @@ translationProvider: fxtwitter
 *   **`sub_targetLang`**: 订阅推送翻译目标语言。默认 `zh-CN`。
 *   API 与浏览器能识别出原文语言时，若原文与目标语言相同，Google 翻译和 ChatLuna 翻译都会自动跳过；语言未知时仍会正常翻译。
 
-### 4. 获取方式设置
+### 5. 获取方式设置
 
-*   **`apiProvider`**: API 来源。默认 `vxtwitter`。
+*   **`apiProvider`**: API 来源。默认 `fxtwitter`。
     *   **`vxtwitter`**: 兼容性较好，返回结构简单，旧版本默认来源。部分 X 长文/Note Tweet 可能只返回短文本片段。
     *   **`fxtwitter`**: 对长文/Note Tweet 的正文支持通常更完整，也会返回替换后的外链文本。返回结构与 vxtwitter 不同，插件会做兼容转换。
 *   **`tweetFetchMode`**: 推文文本获取方式。默认 `api`。
@@ -128,7 +157,7 @@ translationProvider: fxtwitter
     *   **`api`**: 使用上方选择的 API 来源返回的媒体地址。
     *   **`browser`**: 从 X 页面 DOM 和网络响应中提取 `pbs.twimg.com` 与 `video.twimg.com` 媒体地址。
 
-### 5. 文件发送设置
+### 6. 文件发送设置
 
 *   **`separateMediaSend`**: 是否将推文媒体独立发送。默认 `false`。开启后，文本和截图先作为主消息发送，推文图片、GIF 和视频会作为后续消息逐条发送。
 *   **`imageTransferMode`**: 图片传递方式。默认 `buffer`。

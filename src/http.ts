@@ -55,17 +55,18 @@ export function createKoishiFetch(ctx: Context, proxy?: URL, allowInsecureProxy 
   }
 }
 
-export async function requestText(ctx: Context, url: string, proxyFetch?: typeof fetch, form?: URLSearchParams): Promise<string> {
+export async function requestText(ctx: Context, url: string, proxyFetch?: typeof fetch, form?: URLSearchParams, signal?: AbortSignal): Promise<string> {
   const headers = {
     'User-Agent': 'Koishi-Twitter-Fetcher',
     ...(form ? { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' } : {}),
   }
   if (!proxyFetch && ctx.http) {
     const http = ctx.http.extend({ headers, timeout: 15000 })
-    return form ? http.post(url, form, { responseType: 'text' }) : http.get(url, { responseType: 'text' })
+    return form ? http.post(url, form, { responseType: 'text', signal }) : http.get(url, { responseType: 'text', signal })
   }
   const response = await (proxyFetch || fetch)(url, {
-    method: form ? 'POST' : 'GET', headers, body: form?.toString(), signal: AbortSignal.timeout(15000),
+    method: form ? 'POST' : 'GET', headers, body: form?.toString(),
+    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000),
   })
   if (!response.ok) {
     await response.body?.cancel().catch(() => {})

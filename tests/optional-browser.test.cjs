@@ -97,10 +97,11 @@ test('a fresh instance resolves public links without database, canvas, browser, 
     assert.equal(config.textMode, 'auto')
     assert.equal(config.parse_enableTranslation, false)
     assert.equal(manifest.koishi.service.required.length, 0)
-    plugin.apply({ on: noop, inject: noop, command: () => ({ action: noop }), middleware: fn => { parse = fn } }, config)
+    plugin.apply({ on: noop, inject: noop, setInterval: noop, command: () => ({ action: noop }), middleware: fn => { parse = fn } }, config)
     await parse({ platform: 'onebot', content: 'https://mobile.twitter.com/u/status/200?foo=1',
       send: async () => { throw Error('quotes not supported') },
       bot: { sendMessage: async (_, message) => { output = message } } }, noop)
+    assert.match(String(output), /public post/)
     assert.match(String(output), /public post/)
     assert.equal(requests, 1)
     assert.ok(!modules.some(m => /canvas|twitter-scraper|puppeteer/.test(m)))
