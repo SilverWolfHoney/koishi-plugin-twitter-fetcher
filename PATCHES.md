@@ -14,7 +14,7 @@
 - 链接解析接受 x.com、twitter.com、移动端链接、FxTwitter/VxTwitter 包装链接和 i/web/status，统一为安全的状态路径。
 - 新增 `X热榜`、`X热榜订阅 HH:mm` 和 `X热榜退订`。使用实测可用的 FxTwitter v2 `/2/trends`，公共缓存每小时最多一次，跨重载保留最近两次成功快照。接口返回空排名时不伪造官方排名，变化只在两个快照具有相同排名语义时计算。定时发送按会话保存，群聊修改需要管理员权限，发送前持久化每日 claim，超时不重复发送。
 
-## API 完整性与独享代理重构（未发布）
+## API 完整性与独享代理重构（1.2.0）
 
 - 抽出 `src/tweet-api.ts`，统一归一化 vxTwitter 和 fxTwitter 的普通推文、Note Tweet、X Article、引用推文及图片、视频和动图变体。只在主来源明确缺少正文、媒体或引用内容时查询另一个来源，失败时保留主来源已有内容并在消息中说明缺失项。
 - 抽出 `src/http.ts`。开启 `isProxy` 时由插件自己的 undici `ProxyAgent` 负责 API、备用 API、媒体、大小探测、搜索和翻译，避免旧版 Koishi 忽略 `proxyAgent` 配置后静默直连。关闭 `proxyApi` 仍可让 API 走宿主 HTTP，媒体在启用插件代理时始终走独享代理。
