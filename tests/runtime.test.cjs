@@ -57,7 +57,7 @@ function setup(options = {}, noCanvas = false) {
     },
   }
   const ctx = {
-    model: { extend: noop }, inject: noop, on: noop, http,
+    model: { extend: noop }, inject: (deps, fn) => { if (deps.includes('database')) fn(ctx) }, on: noop, http,
     command: name => ({ action: fn => { state.commands[name] = fn } }),
     middleware: fn => { state.parse = () => fn({ bot, channelId: 'A', platform: 'onebot', content: 'https://x.com/u/status/200' }, noop) },
     setInterval: fn => { state.tick = fn },
@@ -256,7 +256,7 @@ test('cards, captions, original and quoted media are distinct QQ nodes, even if 
   assert.match(nodes[1].attrs.content, /status\/200[\s\S]+status\/201/)
   assert.doesNotMatch(nodes[1].attrs.content, /Main|Quote/)
   assert.deepEqual(files.find(([url]) => url === avatar), [avatar, 'error', 4000])
-  assert.equal(files.filter(([url]) => url === photo).length, 2)
+  assert.equal(files.filter(([url]) => url === photo).length, 1)
 })
 
 test('localized fxTwitter response is reused, with no Google or model request and no second API hit', async () => {

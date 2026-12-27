@@ -22,8 +22,10 @@ const logger = { warn: (...a) => warnings.push(a.join(' ')), info: () => {} }
 
 function makeFactory(browserImpl) {
   return new Function('require', 'process', 'URL', 'browserImpl', 'logger', `
-    var TRANS_API_COOLDOWN_UNTIL = 0;
-    var state = { cooldown: () => TRANS_API_COOLDOWN_UNTIL, set: (v) => { TRANS_API_COOLDOWN_UNTIL = v; } };
+    var cooldown = 0;
+    var timelineCooldown = { get: () => cooldown, set: (ctx, until) => { cooldown = until; } };
+    function retryDelay(error, fallback) { return fallback; }
+    var state = { cooldown: () => cooldown, set: (v) => { cooldown = v; } };
     function proxyHttpOptions(p) { return p ? { proxyAgent: p } : {}; }
     function isMediaTweet(tweet) {${isMediaTweetBody}}
     async function requestText(ctx, url, proxyFetch) { return ctx.http.extend({}).get(url, { responseType: 'text', ...(proxyFetch ? { proxyAgent: proxyFetch } : {}) }); }

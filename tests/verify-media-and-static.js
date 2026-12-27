@@ -55,7 +55,7 @@ const checks = [
   ['ChatLuna v2 可用性检查 ctx.ai?.chat', /ctx\.ai\?\.chat/],
   ['ChatLuna v2 流式调用 ctx.ai.chat().bind()', /ctx\.ai\.chat\(modelName\)\.bind\(\)/],
   ['ChatLuna v2 模型回退 @chat', /selectedModel \|\| defaultModel \|\| "@chat"/],
-  ['ChatLuna v2 inject.optional 含 ai', /optional: \["puppeteer", "console", "ffmpeg", "chatluna", "ai"\]/],
+  ['ChatLuna v2 inject.optional 含 ai', /optional: \["puppeteer", "console", "ffmpeg", "chatluna", "ai", "database"\]/],
   ['temp 目录基于 process.cwd()', /process\.cwd\(\), config\.tempPath/],
   ['curl 失败时回退', /改用 curl 回退/],
 ]

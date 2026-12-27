@@ -34,7 +34,7 @@ export function createKoishiFetch(ctx: Context, proxy?: URL, allowInsecureProxy 
     const redirect = init?.redirect || request?.redirect
     const signal = init?.signal || request?.signal
     const fields = Object.fromEntries(headers.entries())
-    if (dispatcher) {
+    if (dispatcher || !ctx.http) {
       // 保留搜索的 CSRF 头。只对代理本身应用可选的证书例外。
       return await undiciFetch(url, {
         method, headers: fields, body: body as Parameters<typeof undiciFetch>[1]['body'],
@@ -60,16 +60,16 @@ export async function requestText(ctx: Context, url: string, proxyFetch?: typeof
     'User-Agent': 'Koishi-Twitter-Fetcher',
     ...(form ? { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' } : {}),
   }
-  if (!proxyFetch) {
+  if (!proxyFetch && ctx.http) {
     const http = ctx.http.extend({ headers, timeout: 15000 })
     return form ? http.post(url, form, { responseType: 'text' }) : http.get(url, { responseType: 'text' })
   }
-  const response = await proxyFetch(url, {
+  const response = await (proxyFetch || fetch)(url, {
     method: form ? 'POST' : 'GET', headers, body: form?.toString(), signal: AbortSignal.timeout(15000),
   })
   if (!response.ok) {
     await response.body?.cancel().catch(() => {})
-    throw Object.assign(new Error('HTTP ' + response.status), { response: { status: response.status } })
+    throw Object.assign(new Error('HTTP ' + response.status), { response: { status: response.status, headers: response.headers } })
   }
   return response.text()
 }

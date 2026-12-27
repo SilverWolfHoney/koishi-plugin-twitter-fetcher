@@ -1,6 +1,6 @@
-import type { SKRSContext2D } from '@napi-rs/canvas'
 import type { TweetData } from './tweet-api'
 
+type Metrics = { font: string, measureText(text: string): { width: number } }
 export type TextMode = 'text' | 'auto' | 'image'
 export interface CardContent {
   tweet: TweetData
@@ -55,7 +55,7 @@ export type Page = { height: number, blocks: Block[] }
 
 // Use the same font metrics as the final canvas. Prefer word / CJK punctuation
 // boundaries, but allow a long URL to wrap at any complete grapheme.
-export function wrapText(ctx: SKRSContext2D, text: string, width: number): Line[] {
+export function wrapText(ctx: Metrics, text: string, width: number): Line[] {
   const lines: Line[] = []
   let gap = 0
   for (const paragraph of text.split(hardBreak)) {
@@ -101,14 +101,14 @@ export function wrapText(ctx: SKRSContext2D, text: string, width: number): Line[
   return lines
 }
 
-export function ellipsis(ctx: SKRSContext2D, value: string, width: number) {
+export function ellipsis(ctx: Metrics, value: string, width: number) {
   if (ctx.measureText(value).width <= width) return value
   const chars = glyphs(value.slice(0, 256))
   while (chars.length && ctx.measureText(chars.join('') + '…').width > width) chars.pop()
   return chars.join('') + '…'
 }
 
-export function layout(ctx: SKRSContext2D, { tweet, translation }: CardContent): Page[] {
+export function layout(ctx: Metrics, { tweet, translation }: CardContent): Page[] {
   const pages: Page[] = []
   if ((tweet.text?.length || 0) + (tweet.quote?.text?.length || 0) + (translation?.text.length || 0) > 24000) {
     throw new Error('正文超出卡片排版上限')

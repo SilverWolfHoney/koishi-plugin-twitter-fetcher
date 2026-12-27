@@ -72,3 +72,39 @@ test('a missing browser service leaves the user timeline fallback available', as
   assert.match(s.sent[0], /API text/)
   assert.deepEqual(s.browserModules, [])
 })
+
+test('a fresh instance resolves public links without database, canvas, browser, search client or host HTTP', async () => {
+  const source = fs.readFileSync(require.resolve('../lib'), 'utf8')
+  const noop = () => {}
+  const modules = []
+  const plugin = new Function('module', 'require', '__dirname', source + '\nreturn module.exports')({}, id => {
+    modules.push(id)
+    if (id === 'koishi') return { ...require(id), Logger: class { info() {} warn() {} } }
+    return require(id)
+  }, __dirname)
+  const original = global.fetch
+  let parse, output, requests = 0
+  global.fetch = async url => {
+    requests++
+    assert.equal(url, 'https://api.fxtwitter.com/u/status/200')
+    return Response.json({ tweet: { text: 'public post', author: { screen_name: 'u' } } })
+  }
+  try {
+    const config = plugin.Config({})
+    assert.equal(config.isProxy, false)
+    assert.equal(config.showScreenshot, false)
+    assert.equal(config.enableSubscription, false)
+    assert.equal(config.textMode, 'auto')
+    assert.equal(config.parse_enableTranslation, false)
+    assert.equal(manifest.koishi.service.required.length, 0)
+    plugin.apply({ on: noop, inject: noop, command: () => ({ action: noop }), middleware: fn => { parse = fn } }, config)
+    await parse({ platform: 'onebot', content: 'https://mobile.twitter.com/u/status/200?foo=1',
+      send: async () => { throw Error('quotes not supported') },
+      bot: { sendMessage: async (_, message) => { output = message } } }, noop)
+    assert.match(String(output), /public post/)
+    assert.equal(requests, 1)
+    assert.ok(!modules.some(m => /canvas|twitter-scraper|puppeteer/.test(m)))
+  } finally {
+    global.fetch = original
+  }
+})

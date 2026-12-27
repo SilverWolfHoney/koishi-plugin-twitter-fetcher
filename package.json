@@ -51,14 +51,13 @@
       "zh": "【非官方修改版】自动解析推特/Twitter/X链接，支持用户与话题标签订阅、浏览器原生获取、翻译、真 GIF 和多种媒体发送方式；额外修复浏览器优先取数、代理、合并转发降级等问题。"
     },
     "service": {
-      "required": [
-        "database"
-      ],
+      "required": [],
       "optional": [
         "puppeteer",
         "console",
         "ffmpeg",
-        "chatluna"
+        "chatluna",
+        "database"
       ]
     }
   },
@@ -66,7 +65,7 @@
     "build": "esbuild src/index.ts --bundle --platform=node --format=cjs --target=node18 --charset=utf8 --external:koishi --external:koishi-plugin-puppeteer --external:@koishijs/plugin-console --external:koishi-plugin-chatluna/* --external:@the-convocation/twitter-scraper --external:puppeteer-core --external:puppeteer-finder --external:undici --external:@napi-rs/canvas --outfile=lib/index.js && tsc --emitDeclarationOnly",
     "build:client": "node -e \"import('@koishijs/client/lib').then(({ build }) => build(process.cwd()))\"",
     "prepack": "npm run build && npm run build:client",
-    "test:patch": "node tests/verify-subscription-and-forward.js lib/index.js && node tests/verify-media-and-static.js lib/index.js && node --test tests/runtime.test.cjs tests/optional-browser.test.cjs tests/tweet-api.test.cjs tests/http.test.cjs tests/tweet-card.test.cjs"
+    "test:patch": "node tests/verify-subscription-and-forward.js lib/index.js && node tests/verify-media-and-static.js lib/index.js && node --test tests/runtime.test.cjs tests/optional-browser.test.cjs tests/tweet-api.test.cjs tests/http.test.cjs tests/tweet-card.test.cjs tests/tweet-client.test.cjs"
   },
   "dependencies": {
     "@the-convocation/twitter-scraper": "0.22.3",
