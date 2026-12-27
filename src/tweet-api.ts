@@ -12,9 +12,13 @@ export type TweetData = {
   url?: string
   userScreenName?: string
   author?: string
+  avatarUrl?: string
+  verified?: boolean
+  stats?: { replies?: number, reposts?: number, likes?: number }
   createdAt?: number
   text?: string
   language?: string
+  translation?: { text: string, target: string, provider?: string }
   media: TweetMedia[]
   quote?: TweetData
   quoteUrl?: string
@@ -27,7 +31,25 @@ type Entry = Record<string, any>
 const list = (value: unknown): any[] => Array.isArray(value) ? value : []
 const str = (value: unknown): string => typeof value === 'string' ? value.trim() : ''
 const statusId = (url: string) => url.match(/^https?:\/\/(?:www\.)?(?:x|twitter)\.com\/(?:\w+|i\/web)\/status\/(\d+)(?:[/?#]|$)/i)?.[1]
-const statusHandle = (url: string) => url.match(/^https?:\/\/(?:www\.)?(?:x|twitter)\.com\/(\w+)\/status\/\d+(?:[/?#]|$)/i)?.[1]
+const statusHandle = (url: string) => url.match(/^https?:\/\/(?:www\.)?(?:x|twitter)\.com\/(?!i\/)(\w+)\/status\/\d+(?:[/?#]|$)/i)?.[1]
+
+// Only forward the public status path to API providers. Drop tracking parameters,
+// attachment indices, and the wrapper domain from copied mobile / embed links.
+export function extractTweetLink(content: string) {
+  const match = content?.match(/https?:\/\/(?:(?:www|mobile|m)\.)?(?:twitter|x|fxtwitter|vxtwitter|fixupx)\.com\/(i\/web|\w{1,32})\/status(?:es)?\/(\d{1,20})(?![\w])/i)
+  if (match) return 'https://x.com/' + (match[1].toLowerCase() === 'i/web' ? 'i' : match[1]) + '/status/' + match[2]
+}
+
+// Avatars are decoration only. Never add them to the post's media list.
+export function avatarUrl(value: unknown) {
+  const url = str(value)
+  if (/^https:\/\/pbs\.twimg\.com\/profile_images\/\d+\/[\w.-]+\.(?:png|jpe?g|webp)$/i.test(url)) return url
+}
+
+function count(value: unknown): number | undefined {
+  if (typeof value === 'string' && /^\d+$/.test(value)) value = Number(value)
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return value
+}
 
 function timestamp(tweet: Entry) {
   const seconds = tweet.created_timestamp ?? tweet.date_epoch
@@ -128,16 +150,25 @@ function normalize(tweet: Entry, requestedId: string | undefined, original: bool
   if (!tweet || typeof tweet !== 'object' || tweet.type === 'tombstone' || tweet.error) return null
   const id = str(tweet.id ?? tweet.tweetID) || statusId(str(tweet.url ?? tweet.tweetURL)) || requestedId
   if (id && (!/^\d+$/.test(id) || (requestedId && id !== requestedId))) return null
-  const sourceUrl = str(tweet.url ?? tweet.tweetURL) || requestedUrl
+  const link = str(tweet.url ?? tweet.tweetURL)
+  const sourceUrl = statusId(link) && statusId(link) === id ? link : requestedUrl
   const handle = str(tweet.author?.screen_name ?? tweet.user_screen_name ?? tweet.user?.screen_name)
     || statusHandle(sourceUrl)
   const userScreenName = /^\w+$/.test(handle) ? handle : undefined
+  const verified = tweet.author?.verification?.verified ?? tweet.author?.verified ?? tweet.user_verified
   const data: TweetData = {
     id, userScreenName,
     url: sourceUrl || (id ? `https://x.com/${userScreenName || 'i'}/status/${id}` : undefined),
     author: str(tweet.author?.name ?? tweet.user_name ?? tweet.user?.name) || undefined,
+    avatarUrl: avatarUrl(tweet.author?.avatar_url ?? tweet.user_profile_image_url ?? tweet.user?.profile_image_url_https),
+    verified: typeof verified === 'boolean' ? verified : undefined,
+    stats: { replies: count(tweet.replies), reposts: count(tweet.retweets), likes: count(tweet.likes) },
     createdAt: timestamp(tweet),
     language: str(tweet.lang ?? tweet.language) || undefined,
+    translation: str(tweet.translation?.text) && str(tweet.translation?.target_lang) ? {
+      text: str(tweet.translation.text), target: str(tweet.translation.target_lang),
+      provider: str(tweet.translation.provider).toLowerCase(),
+    } : undefined,
     ...readText(tweet),
     ...readMedia(tweet, original),
   }
@@ -177,6 +208,13 @@ export function mergeApiTweets(primary: TweetData, secondary: TweetData): TweetD
     ...primary,
     userScreenName: primary.userScreenName || secondary.userScreenName,
     author: primary.author || secondary.author,
+    avatarUrl: primary.avatarUrl || secondary.avatarUrl,
+    verified: primary.verified ?? secondary.verified,
+    stats: {
+      replies: primary.stats?.replies ?? secondary.stats?.replies,
+      reposts: primary.stats?.reposts ?? secondary.stats?.reposts,
+      likes: primary.stats?.likes ?? secondary.stats?.likes,
+    },
     createdAt: primary.createdAt ?? secondary.createdAt,
     url: primary.url || secondary.url,
     language: primary.language || secondary.language,

@@ -5,8 +5,8 @@ const { EventEmitter } = require('node:events')
 const { h } = require('koishi')
 
 // Exercise the built middleware and scheduled job, with no network or real sends.
-function setup(options = {}) {
-  const state = { id: '200', sent: [], rows: {}, api: { text: 'ok' }, ids: [], commands: {} }
+function setup(options = {}, noCanvas = false) {
+  const state = { id: '200', sent: [], rows: {}, api: { text: 'ok' }, ids: [], commands: {}, requests: [], canvasLoads: 0 }
   const noop = () => {}
   const mocks = {
     koishi: { ...require('koishi'), sleep: noop, Logger: class { info() {} warn() {} } },
@@ -22,12 +22,20 @@ function setup(options = {}) {
   const source = fs.readFileSync(require.resolve('../lib'), 'utf8')
   const plugin = new Function('module', 'require', '__dirname', source +
     '\nreturn { ...module.exports, BrowserManager, createKoishiFetch, getTweetDataByBrowser }'
-  )({}, id => mocks[id] || require(id), __dirname)
+  )({}, id => {
+    if (id === '@napi-rs/canvas') {
+      state.canvasLoads++
+      if (noCanvas) throw Object.assign(new Error('missing native library'), { code: 'MODULE_NOT_FOUND' })
+    }
+    return mocks[id] || require(id)
+  }, __dirname)
 
   const http = async (url, options) => state.download(url, options)
   http.extend = () => http
-  http.get = async () => {
+  http.get = async url => {
+    state.requests.push(url)
     if (state.api instanceof Error) throw state.api
+    if (typeof state.api === 'function') return JSON.stringify(await state.api(url))
     return JSON.stringify(state.api)
   }
   const page = {
@@ -39,6 +47,11 @@ function setup(options = {}) {
     online: true, platform: 'onebot',
     async sendMessage(group, message) {
       state.sent.push({ group, message })
+      if (state.rejectOnce) {
+        const error = state.rejectOnce
+        state.rejectOnce = null
+        throw error
+      }
       if (group === state.fail) throw new Error('offline')
       return ['message-id']
     },
@@ -189,4 +202,142 @@ test('opening a page cancels idle shutdown and disposal prevents relaunch', asyn
   assert.equal(manager.idleTimer, null)
   await manager.dispose()
   await assert.rejects(manager.page())
+})
+
+const fx = { apiProvider: 'fxtwitter', useForward: true, textMode: 'image' }
+const bilingual = { ...fx, translationProvider: 'fxtwitter', parse_enableTranslation: true, parse_targetLang: 'zh-CN' }
+const avatar = 'https://pbs.twimg.com/profile_images/123/abc_200x200.jpg'
+function items(figure) {
+  assert.equal(figure.type, 'figure')
+  return figure.children.map(n => {
+    assert.equal(n.type, 'message')
+    assert.equal(n.children.length, 1)
+    return n.children[0]
+  })
+}
+const pngHeight = image => {
+  assert.ok(image.attrs.src.startsWith('data:image/png;base64,'))
+  const bytes = Buffer.from(image.attrs.src.split(',')[1], 'base64')
+  assert.equal(bytes.readUInt32BE(16), 1080)
+  return bytes.readUInt32BE(20)
+}
+
+test('text is the default, auto honors the threshold and hidden text never generates a card', async () => {
+  for (const cfg of [{}, { textMode: 'auto', cardThreshold: 100 }, { textMode: 'image', sendText: false }]) {
+    const s = setup(cfg)
+    s.api = { text: 'A'.repeat(99), user_profile_image_url: avatar }
+    await s.parse()
+    assert.equal(s.canvasLoads, 0)
+    assert.doesNotMatch(String(s.sent[0].message), /<img/)
+    if (cfg.sendText === false) assert.doesNotMatch(String(s.sent[0].message), /AAAA/)
+  }
+  const s = setup({ textMode: 'auto', cardThreshold: 100, parse_showLink: false, sendMedia: false })
+  s.api = { text: 'A'.repeat(100) }
+  await s.parse()
+  const [img] = h.normalize(s.sent[0].message)
+  assert.ok(pngHeight(img) > 350)
+})
+
+test('cards, captions, original and quoted media are distinct QQ nodes, even if the avatar fails', async () => {
+  const s = setup(fx)
+  const files = []
+  s.api = { tweet: { id: '200', text: 'Main', author: { name: 'Example', avatar_url: avatar },
+    media: { photos: [{ url: photo }] },
+    quote: { id: '201', text: 'Quote', author: { screen_name: 'q' }, mediaURLs: [photo] } } }
+  s.download = async (url, options) => {
+    files.push([url, options.redirect, options.timeout])
+    if (url === avatar) throw new Error('avatar offline')
+    return new Response(bytes, { headers: { 'content-type': 'image/jpeg' } })
+  }
+  await s.parse()
+  const nodes = items(s.sent[0].message)
+  assert.deepEqual(nodes.map(n => n.type), ['img', 'text', 'img', 'img'])
+  assert.ok(pngHeight(nodes[0]) > 530)
+  assert.match(nodes[1].attrs.content, /status\/200[\s\S]+status\/201/)
+  assert.doesNotMatch(nodes[1].attrs.content, /Main|Quote/)
+  assert.deepEqual(files.find(([url]) => url === avatar), [avatar, 'error', 4000])
+  assert.equal(files.filter(([url]) => url === photo).length, 2)
+})
+
+test('localized fxTwitter response is reused, with no Google or model request and no second API hit', async () => {
+  const s = setup(bilingual)
+  s.api = { tweet: { id: '200', text: 'Read this.', lang: 'en', translation: {
+    text: '请阅读这段话。', target_lang: 'zh-cn', provider: 'grok',
+  } } }
+  await s.parse()
+  assert.deepEqual(s.requests, ['https://api.fxtwitter.com/u/status/200/zh-CN'])
+  const height = pngHeight(items(s.sent[0].message)[0])
+  for (const change of [{ lang: 'zh' }, { translation: null }, { translation: { text: 'incorrect', target_lang: 'fr' } }]) {
+    const t = setup(bilingual)
+    t.api = { tweet: { ...s.api.tweet, ...change } }
+    await t.parse()
+    assert.ok(pngHeight(items(t.sent[0].message)[0]) < height)
+    assert.equal(t.requests.length, 1)
+  }
+  const t = setup({ ...bilingual, textMode: 'text' })
+  t.api = s.api
+  await t.parse()
+  assert.match(items(t.sent[0].message)[0].attrs.content, /Grok 翻译[\s\S]+请阅读/)
+  assert.equal(t.canvasLoads, 0)
+})
+
+test('localized route failure falls back to the ordinary endpoint and retains the post', async () => {
+  const s = setup(bilingual)
+  s.api = url => {
+    if (url.endsWith('/zh-CN')) throw new Error('translation offline')
+    return { tweet: { id: '200', text: 'Ordinary API still works.' } }
+  }
+  await s.parse()
+  assert.deepEqual(s.requests, ['https://api.fxtwitter.com/u/status/200/zh-CN', 'https://api.fxtwitter.com/u/status/200'])
+  assert.ok(pngHeight(items(s.sent[0].message)[0]) > 350)
+})
+
+test('native library missing: long text is split without losing markup, emoji or any original media', async () => {
+  for (const useForward of [true, false]) {
+    const s = setup({ ...fx, useForward }, true)
+    const text = ('<b>literal</b> 👩🏻‍💻 ' + 'a'.repeat(189) + '\n').repeat(12).trim()
+    s.api = { text, mediaURLs: [photo] }
+    s.download = () => new Response(bytes, { headers: { 'content-type': 'image/jpeg' } })
+    await s.parse()
+    const nodes = useForward ? items(s.sent[0].message) : s.sent.map(m => m.message)
+    const body = nodes.filter(n => n.type === 'text')
+    assert.ok(body.length > 2 && body.every(n => n.attrs.content.length <= 700))
+    assert.ok(body.map(n => n.attrs.content).join('').endsWith(text))
+    assert.equal(nodes.at(-1).type, 'img')
+    assert.equal(s.canvasLoads, 1)
+  }
+})
+
+test('an explicit card rejection retries text once, timeout is never retried', async () => {
+  for (const error of ['rejected', 'timeout']) {
+    const s = setup(fx)
+    s.api = { text: 'One body' }
+    s.rejectOnce = new Error(error)
+    await s.parse()
+    assert.equal(s.sent.length, error === 'timeout' ? 1 : 2)
+    if (s.sent.length === 2) {
+      const nodes = items(s.sent[1].message)
+      assert.equal(nodes.length, 1)
+      assert.match(nodes[0].attrs.content, /One body/)
+      assert.doesNotMatch(nodes[0].attrs.content, /媒体发送失败/)
+    }
+  }
+})
+
+test('separate originals, download warnings, hidden links and subscription cards have independent controls', async () => {
+  const s = setup({ ...fx, parse_showLink: false, separateMediaSend: true, sub_textMode: 'text' })
+  s.api = { text: 'photo', mediaURLs: [photo, 'https://pbs.twimg.com/media/missing.jpg'] }
+  s.download = url => url === photo ? new Response(bytes, { headers: { 'content-type': 'image/jpeg' } }) : new Response(null, { status: 404 })
+  await s.parse()
+  assert.equal(s.sent.length, 2)
+  const [card, warning] = items(s.sent[0].message)
+  assert.ok(pngHeight(card))
+  assert.match(warning.attrs.content, /媒体下载或转换失败/)
+  assert.doesNotMatch(warning.attrs.content, /https/)
+  assert.equal(s.sent[1].message.type, 'img')
+  const t = setup({ textMode: 'text', sub_textMode: 'image', sub_useForward: true })
+  await t.tick()
+  assert.ok(pngHeight(items(t.sent[0].message)[0]))
+  await t.parse()
+  assert.doesNotMatch(String(t.sent.at(-1).message), /<img/)
 })

@@ -49,6 +49,31 @@
 ## 使用
 直接在安装有插件的 koishi bot 群组或者私聊发送 x 链接即可，插件会自动解析并发送推文。
 
+### 在 QQ 上发送推文卡片
+
+在「解析设置」里把正文样式选为「图片卡片」即可。想让短帖保持可复制的文字，可以选择「仅长文转图片」。订阅有独立的正文样式开关。已有安装升级后仍使用文字。
+
+下面的配置使用 API 获取原文和可用的简体中文译文。每页卡片、可点击的原帖链接、每张原图和每段视频在 QQ 合并转发中各占一个节点。
+
+```yaml
+tweetFetchMode: api
+mediaFetchMode: api
+apiProvider: fxtwitter
+showScreenshot: false
+sendText: true
+textMode: image
+sendMedia: true
+parse_showLink: true
+useForward: true
+parse_enableTranslation: true
+parse_targetLang: zh-CN
+translationProvider: fxtwitter
+```
+
+- 卡片在本机用可选依赖 `@napi-rs/canvas` 绘制。无需浏览器或 X 登录 Cookie。Linux 推荐安装 Noto Sans CJK 和 Noto Color Emoji，安装后重启 Koishi。需要网页截图时仍可单独开启 `showScreenshot`。
+- 卡片按字宽换行并自动分页，最多 12 页。可显示作者、头像、认证标记、原文、译文、一层引用、发布时间（UTC+8）和 API 返回的互动数。头像不可用时显示首字母，认证和各项统计缺失时隐藏相应标记。
+- 关闭 `sendMedia` 仍可发送正文卡片。关闭 `sendText` 会同时关闭卡片。图片里的链接无法直接点击，建议保留 `parse_showLink` 或 `sub_showLink`。
+- 缺少绘图库、中日韩字体或正文超出排版上限时，插件会自动将正文拆成较短的文字消息，保留原有媒体。平台明确拒绝合并转发时，插件再尝试发送文字版。超时意味着投递结果未知，此时不会重发。
 
 ## 配置项
 
@@ -58,6 +83,8 @@
 
 *   **`showScreenshot`**: 是否发送推文截图。默认 `true`。
 *   **`sendText`**: 是否发送提取的推文文本。默认 `true`。
+*   **`textMode`** 可选 `text`（默认）、`image`（正文图片卡片）、`auto`（仅长文转图片）。
+*   **`cardThreshold`** 在 `auto` 下，原文、译文和引用正文的合计长度达到该值时转成图片。默认 `600`，手动与订阅共用。
 *   **`sendMedia`**: 是否发送推文中的图片和视频。默认 `true`。
 *   **`downloadOriginalImage`**: 是否下载原图。API 模式会继续使用原来的原图规则；浏览器媒体模式会把 `pbs.twimg.com/media` 图片地址改为 `name=orig`。默认 `false`。
 *   **`cookie`**: Twitter/X 登录 Cookie，也就是 `auth_token`。
@@ -71,6 +98,7 @@
 *   **`sub_showLink`**: 推送时是否附带原始推文链接。默认 `true`。
 *   **`sub_showScreenshot`**: 推送时是否发送截图。默认 `true`。
 *   **`sub_sendText`**: 推送时是否发送文本。默认 `true`。
+*   **`sub_textMode`** 订阅推送的正文样式，取值同 `textMode`，默认 `text`。
 *   **`sub_sendMedia`**: 推送时是否发送媒体文件。默认 `true`。
 *   **`sub_downloadOriginalImage`**: 推送时是否下载原图。默认 `false`。
 *   **`sub_useForward`**: 推送时是否使用合并转发。默认 `false`。
@@ -78,6 +106,7 @@
 ### 3. 翻译设置
 
 *   **`translationProvider`**: 翻译服务。默认 `google`。
+    *   **`fxtwitter`** 请求 fxTwitter 随帖译文。搭配 `apiProvider: fxtwitter` 时复用同一份 API 响应。选择其他来源时会额外查询 fxTwitter。没有匹配目标语言的译文时保留原文，不会再调用其他翻译服务。
     *   **`google`**: 调用 Google 翻译接口（现在几乎已经失效了，不推荐使用）。
     *   **`chatluna`**: 调用 ChatLuna 中选择的大语言模型。需要安装并启用 `koishi-plugin-chatluna` 以及对应的模型适配器。
 *   **`chatlunaModel`**: 用于翻译的 ChatLuna 模型。使用 ChatLuna 提供的原生模型下拉选项；选择“无”时使用 ChatLuna 的默认模型。仅在 `translationProvider` 为 `chatluna` 时生效。

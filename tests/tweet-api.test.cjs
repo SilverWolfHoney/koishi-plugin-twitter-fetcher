@@ -2,20 +2,39 @@ const assert = require('node:assert/strict')
 const test = require('node:test')
 const fs = require('node:fs')
 const path = require('node:path')
-const esbuild = require(path.resolve(__dirname, '../../koishi-plugin-twitter-fetcher/node_modules/esbuild'))
+const esbuild = require('esbuild')
 const source = fs.readFileSync(path.resolve(__dirname, '../src/tweet-api.ts'), 'utf8')
 const code = esbuild.transformSync(source, { loader: 'ts', format: 'cjs', target: 'node18' }).code
 const loaded = { exports: {} }
 new Function('module', 'exports', code)(loaded, loaded.exports)
-const { normalizeApiTweet, needsApiFallback, mergeApiTweets } = loaded.exports
-const review = path.resolve(__dirname, '../../twitter-review')
-const read = name => JSON.parse(fs.readFileSync(path.join(review, name), 'utf8'))
+const { normalizeApiTweet, needsApiFallback, mergeApiTweets, extractTweetLink } = loaded.exports
 const URL = 'https://x.com/NASAWebb/status/1546621080298835970'
+const avatar = 'https://pbs.twimg.com/profile_images/123/abc_200x200.jpg'
+const photo = 'https://pbs.twimg.com/media/example.jpg'
+
+test('canonicalizes shared tweet links without trusting the wrapper host or a forged API link', () => {
+  for (const link of ['https://x.com/u/status/42?s=20', 'HTTP://MOBILE.TWITTER.COM/u/status/42/photo/2',
+    'https://www.x.com/u/status/42#comments', 'https://vxtwitter.com/u/status/42/video/1',
+    'https://fxtwitter.com/u/status/42', 'https://fixupx.com/u/statuses/42']) {
+    assert.equal(extractTweetLink('分享一下 ' + link + '。'), 'https://x.com/u/status/42')
+  }
+  assert.equal(extractTweetLink('https://x.com/i/web/status/42'), 'https://x.com/i/status/42')
+  for (const bad of ['https://badx.com/u/status/42', 'https://x.com.example/u/status/42',
+    'https://x.com/u/status/42oops', 'https://x.com/u/status/123456789012345678901', '', undefined]) {
+    assert.equal(extractTweetLink(bad), undefined)
+  }
+  const result = normalizeApiTweet({ tweet: { text: 'a', url: 'https://example.com/redirect' } }, URL, false)
+  assert.equal(result.url, URL)
+})
 
 test('normalizes vxTwitter text and media', () => {
-  const tweet = normalizeApiTweet(read('vxNASAWebb.json'), URL, false)
+  const tweet = normalizeApiTweet({
+    tweetID: '1546621080298835970', user_screen_name: 'NASAWebb', user_profile_image_url: avatar,
+    text: 'The deepest & sharpest infrared view', mediaURLs: [photo],
+  }, URL, false)
   assert.equal(tweet.id, '1546621080298835970')
   assert.equal(tweet.userScreenName, 'NASAWebb')
+  assert.equal(tweet.avatarUrl, avatar)
   assert.match(tweet.text, /deepest & sharpest infrared/)
   assert.equal(tweet.media.length, 1)
   assert.equal(tweet.media[0].type, 'image')
@@ -23,11 +42,37 @@ test('normalizes vxTwitter text and media', () => {
 })
 
 test('normalizes fxTwitter media and removes media t.co links', () => {
-  const tweet = normalizeApiTweet(read('fxNASAWebb.json'), URL, true)
+  const tweet = normalizeApiTweet({ tweet: {
+    id: '1546621080298835970', author: { avatar_url: avatar, verification: { verified: true } },
+    raw_text: { text: 'Hello https://t.co/image', facets: [{ type: 'media', original: 'https://t.co/image' }] },
+    replies: 0, retweets: '47', likes: 172, media: { photos: [{ url: photo }] },
+  } }, URL, true)
   assert.equal(tweet.id, '1546621080298835970')
+  assert.equal(tweet.avatarUrl, avatar)
+  assert.equal(tweet.verified, true)
+  assert.deepEqual(tweet.stats, { replies: 0, reposts: 47, likes: 172 })
+  assert.equal(tweet.text, 'Hello')
   assert.equal(tweet.media.length, 1)
   assert.match(tweet.media[0].url, /name=orig$/)
   assert.doesNotMatch(tweet.text, /t\.co\//)
+})
+
+test('cards use only Twitter avatars, boolean verification and valid counts', () => {
+  for (const url of ['http://pbs.twimg.com/profile_images/123/a.jpg', avatar + '?url=x',
+    'https://pbs.twimg.com@example.org/profile_images/1/a.jpg', 'file:///etc/passwd', photo,
+    'https://pbs.twimg.com/profile_images/1/f.svg']) {
+    const tweet = normalizeApiTweet({ tweet: { text: 'hi', author: { avatar_url: url, verified: 'false' },
+      likes: -7, retweets: 'garbage', replies: 1.5 } }, URL, false)
+    assert.equal(tweet.avatarUrl, undefined)
+    assert.equal(tweet.verified, undefined)
+    assert.ok(Object.values(tweet.stats).every(x => x == null))
+  }
+  const merged = mergeApiTweets({ media: [], stats: { likes: 0 }, verified: false },
+    { media: [], avatarUrl: avatar, stats: { reposts: 3, likes: 1 }, verified: true })
+  assert.equal(merged.avatarUrl, avatar)
+  assert.equal(merged.verified, false)
+  assert.equal(merged.stats.likes, 0)
+  assert.equal(merged.stats.reposts, 3)
 })
 
 test('does not download arbitrary or non-Twitter URLs', () => {
