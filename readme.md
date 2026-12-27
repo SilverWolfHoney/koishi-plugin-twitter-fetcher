@@ -12,20 +12,23 @@
 >
 > 完整改动与背景见 [PATCHES.md](./PATCHES.md)。需要上游原版请安装 `koishi-plugin-twitter-fetcher`。
 
-一个 Twitter/X 内容获取与订阅插件。支持链接实时解析、用户订阅推送、截图、文本、图片、视频。
+一个 Twitter/X 内容获取与订阅插件。支持链接实时解析、用户订阅推送、截图、文本、图片、视频和 X 热榜。
 
 
 ## 升级注意事项
 
-- 媒体下载兼容 Koishi 和 ChatLuna v2。直连与代理都支持原生 Response，无需为下载图片专门开启代理。使用 buffer 和 base64 时直接读取内存中的媒体。
+- 媒体下载兼容 Koishi 和 ChatLuna v2。直连与代理都支持原生 Response。使用 buffer 和 base64 时直接读取内存中的媒体。
 - 用户订阅按机器人、用户名、群和筛选条件分开记录。首次检查沿用旧用户名记录，无需手动迁移。每轮仍只检查最新一条，失败群下轮重试时若已有更新，将处理最新帖。
 - 解析或全部媒体下载失败时，自动任务保留上次进度。部分媒体失败时保留可发送内容并提示。合并转发超时仍按可能已送达处理，避免重复发送。
 - 自签 HTTPS 代理优先使用受信任的证书。新增的 `allowInsecureProxy` 默认关闭，若显式启用，专用 Chromium 会忽略所有证书错误，话题搜索会跳过代理证书验证。该选项不影响系统 curl 和 Koishi HTTP 的证书设置。
+- 开启 `isProxy` 后，插件默认让推文 API、备用 API、媒体、媒体大小探测、话题搜索和谷歌翻译共用插件独享的 HTTP(S) 代理。`proxyApi` 默认开启，显式设为 `false` 时 API 继续使用宿主 HTTP。插件不会改写系统代理或其他插件的请求。
+- 普通 API 解析不依赖 database、Puppeteer、浏览器或 Canvas。启用用户/话题订阅后需要 database，启用截图、浏览器取数或话题搜索后需要 Puppeteer。
 
 ## 功能特性
 
 *   **双模工作**: 同时支持链接实时解析和用户后台订阅。
 *   **双来源获取**: 推文文本和媒体都可分别选择 API 或浏览器获取。
+*   **API 内容归一化**: 统一兼容 vxTwitter 和 fxTwitter 的普通推文、Note Tweet、X Article、引用推文和媒体变体。主来源明确缺正文、媒体或引用内容时才请求另一个来源，并保留已取得的内容。
 *   **浏览器可见文本**: 浏览器模式会读取 X 页面上的可见推文文本，适合需要页面翻译结果的场景。
 *   **原图策略**: 浏览器媒体模式下，启用原图后会把 `pbs.twimg.com/media` 图片地址改为 `name=orig`。
 *   **真 GIF 可选**: 可将 Twitter 动图从 MP4 转为真正的 GIF，需启用 `koishi-plugin-ffmpeg` 服务。
@@ -40,13 +43,38 @@
 ## 安装
 
 1.  从 Koishi 插件市场搜索并安装 `@silverwolfhoney/koishi-plugin-twitter-fetcher`（市场里显示为 `@silverwolfhoney/twitter-fetcher`；上游原版是 `koishi-plugin-twitter-fetcher`）。
-2.  安装并启用 `puppeteer` 和 `database` 服务。
+2.  安装并启用 `database` 服务。纯 API 链接解析不需要 `puppeteer`。选择浏览器抓取、截图、用户订阅浏览器优先或话题搜索时，再安装并启用 `koishi-plugin-puppeteer`。
 3.  若要使用真 GIF 模式，请安装并启用 `koishi-plugin-ffmpeg`。
 4.  若要使用 ChatLuna 模型翻译，请安装并启用 `koishi-plugin-chatluna` 以及至少一个模型适配器，并确保 ChatLuna 中已有可用模型。
 
 ## 使用
 直接在安装有插件的 koishi bot 群组或者私聊发送 x 链接即可，插件会自动解析并发送推文。
 
+### 在 QQ 上发送推文卡片
+
+在「解析设置」里把正文样式选为「图片卡片」即可。想让短帖保持可复制的文字，可以选择「仅长文转图片」。订阅有独立的正文样式开关。已有安装升级后仍使用文字。
+
+下面的配置使用 API 获取原文和可用的简体中文译文。每页卡片、可点击的原帖链接、每张原图和每段视频在 QQ 合并转发中各占一个节点。
+
+```yaml
+tweetFetchMode: api
+mediaFetchMode: api
+apiProvider: fxtwitter
+showScreenshot: false
+sendText: true
+textMode: image
+sendMedia: true
+parse_showLink: true
+useForward: true
+parse_enableTranslation: true
+parse_targetLang: zh-CN
+translationProvider: fxtwitter
+```
+
+- 卡片在本机用可选依赖 `@napi-rs/canvas` 绘制。无需浏览器或 X 登录 Cookie。Linux 推荐安装 Noto Sans CJK 和 Noto Color Emoji，安装后重启 Koishi。需要网页截图时仍可单独开启 `showScreenshot`。
+- 卡片按字宽换行并自动分页，最多 12 页。可显示作者、头像、认证标记、原文、译文、一层引用、发布时间（UTC+8）和 API 返回的互动数。头像不可用时显示首字母，认证和各项统计缺失时隐藏相应标记。
+- 关闭 `sendMedia` 仍可发送正文卡片。关闭 `sendText` 会同时关闭卡片。图片里的链接无法直接点击，建议保留 `parse_showLink` 或 `sub_showLink`。
+- 缺少绘图库、中日韩字体或正文超出排版上限时，插件会自动将正文拆成较短的文字消息，保留原有媒体。平台明确拒绝合并转发时，插件再尝试发送文字版。超时意味着投递结果未知，此时不会重发。
 
 ## 配置项
 
@@ -56,6 +84,8 @@
 
 *   **`showScreenshot`**: 是否发送推文截图。默认 `true`。
 *   **`sendText`**: 是否发送提取的推文文本。默认 `true`。
+*   **`textMode`** 可选 `text`（纯文字）、`image`（正文图片卡片）、`auto`（默认，仅长文转图片）。
+*   **`cardThreshold`** 在 `auto` 下，原文、译文和引用正文的合计长度达到该值时转成图片。默认 `600`，手动与订阅共用。
 *   **`sendMedia`**: 是否发送推文中的图片和视频。默认 `true`。
 *   **`downloadOriginalImage`**: 是否下载原图。API 模式会继续使用原来的原图规则；浏览器媒体模式会把 `pbs.twimg.com/media` 图片地址改为 `name=orig`。默认 `false`。
 *   **`cookie`**: Twitter/X 登录 Cookie，也就是 `auth_token`。
@@ -69,13 +99,43 @@
 *   **`sub_showLink`**: 推送时是否附带原始推文链接。默认 `true`。
 *   **`sub_showScreenshot`**: 推送时是否发送截图。默认 `true`。
 *   **`sub_sendText`**: 推送时是否发送文本。默认 `true`。
+*   **`sub_textMode`** 订阅推送的正文样式，取值同 `textMode`，默认 `text`。
 *   **`sub_sendMedia`**: 推送时是否发送媒体文件。默认 `true`。
 *   **`sub_downloadOriginalImage`**: 推送时是否下载原图。默认 `false`。
 *   **`sub_useForward`**: 推送时是否使用合并转发。默认 `false`。
 
-### 3. 翻译设置
+### 3. X 热榜设置
+
+插件使用 FxTwitter v2 的 `/2/trends?type=trending&count=20`。查询和所有订阅共用一份内存与数据库缓存，首次查询后每小时最多刷新一次。接口返回 `rank: null` 时会明确显示“按返回顺序排列”，不会伪造官方排名。
+
+* **`enableTrends`** 提供 `X热榜`、`X热榜订阅` 和 `X热榜退订`，默认 `true`，不会自动推送。
+* **`trendsCount`** 默认显示 10 条，可设置 1–20 条。
+* **`trendsTimezone`** 默认 `Asia/Shanghai`。订阅格式为 `X热榜订阅 08:30`，每天只推送一次。群聊仅群主、管理员或机器人管理员可修改。
+
+示例
+
+    X热榜
+    X热榜 5
+    X热榜订阅 08:30
+    X热榜退订
+
+热榜只显示名称、接口顺序或排名、最近成功获取时间和两次成功快照之间的变化。不会为每个热词请求推文详情，也不会调用 AI。接口失败时保留最后一次有效榜单。
+
+### 字体和图片卡片依赖
+
+图片卡片是可选功能。新安装默认 `textMode: auto`，短帖仍发送文字，达到 `cardThreshold` 的长帖才绘制 PNG。始终输出卡片可设 `textMode: image`。卡片使用 `@napi-rs/canvas` 和 `image-size`，不需要 Puppeteer。
+
+Linux 服务器建议安装 Noto Sans CJK 和 Noto Color Emoji。Alibaba Cloud Linux 示例
+
+    sudo dnf install google-noto-sans-cjk-fonts google-noto-emoji-color-fonts
+    fc-cache -f
+
+没有 Canvas、中文字体或正文超出 12 页上限时，插件自动回退到分段文字，原图和视频仍会发送。卡片里的网址不可点击，保留 `parse_showLink` 或 `sub_showLink` 可发送原帖链接。翻译失败不会阻塞原文。发送超时不会重发，因为平台可能已经收到了第一条。
+
+### 4. 翻译设置
 
 *   **`translationProvider`**: 翻译服务。默认 `google`。
+    *   **`fxtwitter`** 请求 fxTwitter 随帖译文。搭配 `apiProvider: fxtwitter` 时复用同一份 API 响应。选择其他来源时会额外查询 fxTwitter。没有匹配目标语言的译文时保留原文，不会再调用其他翻译服务。
     *   **`google`**: 调用 Google 翻译接口（现在几乎已经失效了，不推荐使用）。
     *   **`chatluna`**: 调用 ChatLuna 中选择的大语言模型。需要安装并启用 `koishi-plugin-chatluna` 以及对应的模型适配器。
 *   **`chatlunaModel`**: 用于翻译的 ChatLuna 模型。使用 ChatLuna 提供的原生模型下拉选项；选择“无”时使用 ChatLuna 的默认模型。仅在 `translationProvider` 为 `chatluna` 时生效。
@@ -85,9 +145,9 @@
 *   **`sub_targetLang`**: 订阅推送翻译目标语言。默认 `zh-CN`。
 *   API 与浏览器能识别出原文语言时，若原文与目标语言相同，Google 翻译和 ChatLuna 翻译都会自动跳过；语言未知时仍会正常翻译。
 
-### 4. 获取方式设置
+### 5. 获取方式设置
 
-*   **`apiProvider`**: API 来源。默认 `vxtwitter`。
+*   **`apiProvider`**: API 来源。默认 `fxtwitter`。
     *   **`vxtwitter`**: 兼容性较好，返回结构简单，旧版本默认来源。部分 X 长文/Note Tweet 可能只返回短文本片段。
     *   **`fxtwitter`**: 对长文/Note Tweet 的正文支持通常更完整，也会返回替换后的外链文本。返回结构与 vxtwitter 不同，插件会做兼容转换。
 *   **`tweetFetchMode`**: 推文文本获取方式。默认 `api`。
@@ -97,7 +157,7 @@
     *   **`api`**: 使用上方选择的 API 来源返回的媒体地址。
     *   **`browser`**: 从 X 页面 DOM 和网络响应中提取 `pbs.twimg.com` 与 `video.twimg.com` 媒体地址。
 
-### 5. 文件发送设置
+### 6. 文件发送设置
 
 *   **`separateMediaSend`**: 是否将推文媒体独立发送。默认 `false`。开启后，文本和截图先作为主消息发送，推文图片、GIF 和视频会作为后续消息逐条发送。
 *   **`imageTransferMode`**: 图片传递方式。默认 `buffer`。
@@ -166,7 +226,7 @@
 *   `file` 模式要求 Koishi 与适配器能访问同一份本地文件路径。
 *   ChatLuna 是可选依赖。翻译已适配 ChatLuna v2（`cordis` 架构，`ctx.ai` 流式接口）；未安装 ChatLuna 时，默认的 Google 翻译和其他插件功能不受影响。
 *   话题标签搜索必须使用有效的 `auth_token`。插件会先通过 Puppeteer 打开 `x.com`，在内存中取得搜索所需的 `ct0`。
-*   话题搜索请求复用 Koishi 的 HTTP 服务，因此会继承 Koishi 的代理设置。X 的内部接口和限流规则可能变化，搜索失败只会影响话题订阅，不会影响链接解析和原有用户订阅。
+*   话题搜索启用 `isProxy` 时使用插件独享的 HTTP(S) 代理，否则使用宿主 HTTP 服务。X 的内部接口和限流规则可能变化，搜索失败只会影响话题订阅，不会影响链接解析和原有用户订阅。
 
 ##  致谢
 

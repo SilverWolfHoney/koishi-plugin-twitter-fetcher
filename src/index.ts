@@ -1,17 +1,25 @@
 import { Context, Schema, h, Logger, Time, sleep } from 'koishi'
-import Puppeteer from 'koishi-plugin-puppeteer'
+import type {} from 'koishi-plugin-puppeteer'
 import { promises as fs } from 'fs'
 import { resolve, join, extname } from 'path'
 import { createHash, randomUUID } from 'crypto'
 import { spawn } from 'child_process'
 import { pathToFileURL } from 'url'
-import { Scraper, SearchMode, type Tweet } from '@the-convocation/twitter-scraper'
+import type { Scraper, Tweet } from '@the-convocation/twitter-scraper'
 import type {} from '@koishijs/plugin-console'
+import { createKoishiFetch, parseProxy, requestText } from './http'
+import { extractTweetLink, mergeApiTweets, needsApiFallback } from './tweet-api'
+import { coalesce, createTweetReader, retryDelay } from './tweet-client'
+import type { ApiProvider, MediaType, TweetData, TweetMedia } from './tweet-api'
+import { shouldRender, splitText, type TextMode, type CardContent } from './card-layout'
+import { createCardRenderer } from './tweet-card'
+import { registerTrends } from './trend-delivery'
+import { TRENDS_URL } from './trends'
 
 export const name = 'twitter-fetcher'
 export const inject = {
-  required: ['puppeteer', 'database'],
-  optional: ['console', 'ffmpeg', 'chatluna', 'ai'],
+  required: [],
+  optional: ['puppeteer', 'console', 'ffmpeg', 'chatluna', 'ai', 'database'],
 }
 
 const logger = new Logger(name)
@@ -39,7 +47,15 @@ declare module 'koishi' {
 
 interface BaseConfig {
   showScreenshot: boolean
+  parse_showLink: boolean
+  includeQuote: boolean
   sendText: boolean
+  textMode: TextMode
+  cardThreshold: number
+  tweetCacheSeconds: number
+  enableTrends: boolean
+  trendsCount: number
+  trendsTimezone: string
   sendMedia: boolean
   downloadOriginalImage: boolean
   cookie: string
@@ -62,6 +78,7 @@ interface BaseConfig {
   sub_showLink: boolean
   sub_showScreenshot: boolean
   sub_sendText: boolean
+  sub_textMode: TextMode
   sub_sendMedia: boolean
   sub_downloadOriginalImage: boolean
   sub_useForward: boolean
@@ -75,12 +92,10 @@ interface BaseConfig {
 }
 
 type FetchMode = 'api' | 'browser'
-type ApiProvider = 'vxtwitter' | 'fxtwitter'
-type TranslationProvider = 'google' | 'chatluna'
+type TranslationProvider = 'google' | 'chatluna' | 'fxtwitter'
 type FileTransferMode = 'buffer' | 'url' | 'base64' | 'file'
 type GifMode = 'video' | 'realGif'
 type TweetFilterMode = 'all' | 'mediaOnly' | 'textOnly'
-type MediaType = 'image' | 'video' | 'gif'
 
 type FFmpegService = {
   builder(): {
@@ -90,24 +105,10 @@ type FFmpegService = {
   }
 }
 
-type TweetMedia = {
-  url: string
-  type: MediaType
-  mime?: string
-}
-
-type TweetData = {
-  userScreenName?: string
-  author?: string
-  text?: string
-  language?: string
-  media: TweetMedia[]
-}
-
 type ProcessedTweet = {
   failure?: Error
   main?: string | h
-  fallbackText?: string | h
+  fallbackText?: string | h | h[]
   droppedMediaCount?: number
   media: h[]
 }
@@ -116,10 +117,7 @@ type PageProvider = {
   page(): Promise<any>
 }
 
-type TranslationResult = {
-  text: string
-  source: 'translator' | 'chatluna' | 'google'
-}
+type TranslationResult = Pick<CardContent['translation'], 'text' | 'source'>
 
 type HashtagSubscription = {
   hashtag: string
@@ -195,34 +193,46 @@ const langSelectSchema = Schema.union([
 const translationProviderSchema = Schema.union([
   Schema.const('google').description('Google 翻译'),
   Schema.const('chatluna').description('ChatLuna 模型'),
+  Schema.const('fxtwitter').description('fxTwitter 随帖译文'),
 ]).role('radio')
+
+const textModeSchema = () => Schema.union([
+  Schema.const('text').description('文字'),
+  Schema.const('image').description('图片卡片'),
+  Schema.const('auto').description('仅长文转图片'),
+]).role('radio').default('auto')
 
 export const Config: Schema<Config> = Schema.intersect([
   Schema.object({
-    showScreenshot: Schema.boolean().description('是否发送推文截图。').default(true),
+    showScreenshot: Schema.boolean().description('附加 X 网页截图，需要 Puppeteer。使用图片卡片无需开启。').default(false),
+    parse_showLink: Schema.boolean().description('手动解析时附上原帖链接。').default(true),
+    includeQuote: Schema.boolean().description('API 模式下附上被引用的帖子和媒体，最多一层。').default(true),
     sendText: Schema.boolean().description('是否发送提取的推文文本。').default(true),
+    textMode: textModeSchema().description('手动解析的正文样式。卡片无需浏览器，渲染失败时自动回退文字。'),
+    cardThreshold: Schema.number().min(100).max(5000).step(1).default(600).description('仅长文转图片的字数阈值（包含译文和引用，手动解析与订阅共用）。'),
     sendMedia: Schema.boolean().description('是否发送推文中的图片和视频。').default(true),
     downloadOriginalImage: Schema.boolean().description('是否下载原图（最高画质）。API 与浏览器媒体获取都会尽量使用 Twitter 原图参数。').default(false),
     cookie: Schema.string().role('secret').description('Twitter/X 登录 Cookie(auth_token).'),
-    isProxy: Schema.boolean().description('是否使用代理（只影响本插件）。浏览器抓取与媒体下载会经由代理。').default(false),
+    isProxy: Schema.boolean().description('仅为本插件启用 HTTP(S) 代理。默认覆盖推文 API、浏览器、媒体、搜索和谷歌翻译。').default(false),
     proxyHost: Schema.string().role('secret').description('代理服务器地址，形如 http://账号:密码@主机:端口。').default('http://127.0.0.1:7890'),
-    allowInsecureProxy: Schema.boolean().description('仅用于可信自签 HTTPS 代理。开启后专用 Chromium 会忽略所有证书错误，话题搜索会跳过代理证书校验。').default(false),
-    proxyApi: Schema.boolean().description('API 请求（vxtwitter/fxtwitter）是否也走代理。默认关闭：国内可直连且更快。').default(false),
+    allowInsecureProxy: Schema.boolean().description('仅用于可信自签 HTTPS 代理。开启后专用 Chromium 会忽略所有证书错误，插件 HTTP 请求会跳过代理证书校验。').default(false),
+    proxyApi: Schema.boolean().description('启用代理时让 vxTwitter、fxTwitter 和备用源也走代理。关闭时这两个来源沿用宿主 HTTP 设置。').default(true),
     useForward: Schema.boolean().description('是否使用合并转发的形式发送(仅 QQ 平台效果最佳).').default(false),
     silentParsing: Schema.boolean().description('是否关闭解析时的加载提示。').default(false),
   }).description('解析设置 - 当手动发送链接时生效'),
 
   Schema.object({
     sub_showLink: Schema.boolean().description('推送时, 是否在消息顶部附带原始推文链接。').default(true),
-    sub_showScreenshot: Schema.boolean().description('推送时, 是否发送推文截图。').default(true),
+    sub_showScreenshot: Schema.boolean().description('推送时附加 X 网页截图，需要 Puppeteer。').default(false),
     sub_sendText: Schema.boolean().description('推送时, 是否发送提取的推文文本。').default(true),
+    sub_textMode: textModeSchema().description('订阅推送的正文样式。卡片与原图、视频分别发送。'),
     sub_sendMedia: Schema.boolean().description('推送时, 是否发送推文中的图片和视频。').default(true),
     sub_downloadOriginalImage: Schema.boolean().description('推送时, 是否下载原图（最高画质）。').default(false),
     sub_useForward: Schema.boolean().description('推送时, 是否使用合并转发。').default(false),
   }).description('订阅推送内容设置 - 当自动推送订阅时生效'),
 
   Schema.object({
-    translationProvider: translationProviderSchema.description('翻译服务。Google 无需额外插件；ChatLuna 会调用下方选择的大语言模型。').default('google'),
+    translationProvider: translationProviderSchema.description('fxTwitter 仅使用接口随帖返回的译文，缺失时保留原文。ChatLuna 会调用下方选择的大语言模型。').default('google'),
     chatlunaModel: Schema.dynamic('model').description('用于翻译的 ChatLuna 模型。选项由 ChatLuna 提供，仅在翻译服务选择 ChatLuna 时生效；选择“无”时使用 ChatLuna 默认模型。'),
     parse_enableTranslation: Schema.boolean().description('**【手动解析】** 是否开启翻译。当手动发送链接时生效。').default(false),
     parse_targetLang: langSelectSchema.default('zh-CN'),
@@ -231,7 +241,8 @@ export const Config: Schema<Config> = Schema.intersect([
   }).description('翻译设置'),
 
   Schema.object({
-    apiProvider: apiProviderSchema.description('API 来源。vxtwitter 兼容性好；fxtwitter 对长文 Note Tweet 的正文支持更完整。').default('vxtwitter'),
+    apiProvider: apiProviderSchema.description('优先使用的推文 API。fxTwitter 支持长文、引用和随帖译文。').default('fxtwitter'),
+    tweetCacheSeconds: Schema.number().min(0).max(600).step(1).description('成功的推文 API 响应复用时间（秒）。设为 0 只合并正在进行的同一请求。').default(90),
     tweetFetchMode: fetchModeSchema.description('推文文本获取方式。API 使用所选 API 来源；浏览器读取 X 页面上可见文本。').default('api'),
     mediaFetchMode: fetchModeSchema.description('媒体获取方式。API 使用所选 API 来源；浏览器从 X 页面与网络响应中提取媒体资源。').default('api'),
   }).description('获取方式设置'),
@@ -246,7 +257,7 @@ export const Config: Schema<Config> = Schema.intersect([
     ]).role('radio').description('Twitter 动图处理方式。realGif 需要启用 koishi-plugin-ffmpeg 服务，体积和耗时都会增加。').default('video'),
     tempPath: Schema.string().description('临时文件目录。相对于 Koishi 工作目录。file 模式和 realGif 转换会使用此目录。').default('data/temp/twitter-fetcher'),
     maxVideoMB: Schema.number().description('视频体积上限（MB）。先探测大小，超过则跳过该视频，避免代理下载慢导致发送超时。0 表示不限制。').default(40).min(0),
-    skipVideo: Schema.boolean().description('完全跳过推文中的视频。大视频会以 base64 经 WebSocket 传给 NapCat，可能把 NapCat 卡死，建议保持开启。').default(false),
+    skipVideo: Schema.boolean().description('完全跳过视频和动图。网络较慢时也可降低上方视频体积上限。').default(false),
   }).description('文件发送设置'),
 
   Schema.object({
@@ -288,11 +299,15 @@ export const Config: Schema<Config> = Schema.intersect([
   ]),
 
   Schema.object({
+    enableTrends: Schema.boolean().description('启用 X 热榜查询及自愿订阅。首次使用后每小时共享一次刷新，默认不推送。').default(true),
+    trendsCount: Schema.number().min(1).max(20).step(1).default(10).description('查询和每日推送默认显示的条数，实际条数由接口决定。'),
+    trendsTimezone: Schema.string().default('Asia/Shanghai').description('榜单时间和每日推送使用的 IANA 时区，例如 Asia/Shanghai 或 Europe/London。'),
+  }).description('X 热榜设置'),
+
+  Schema.object({
     logDetails: Schema.boolean().description('是否在控制台输出详细的调试日志。').default(false),
   }).description('调试设置'),
 ]) as Schema<Config>
-
-const TWEET_URL_REGEX = /https?:\/\/(twitter\.com|x\.com)\/(\w+)\/status\/(\d+)/g
 
 function extractTweetId(tweetUrl: string) {
   return tweetUrl.match(/\/status\/(\d+)/)?.[1]
@@ -360,6 +375,12 @@ function compileHashtagSubscriptions(subscriptions: HashtagSubscription[] = []) 
     }
   }
   return [...compiled.values()].filter(item => item.targets.length)
+}
+
+function formatByline(tweet: TweetData) {
+  const author = [tweet.author, tweet.userScreenName && '@' + tweet.userScreenName].filter(Boolean).join(' ')
+  const time = tweet.createdAt && new Date(tweet.createdAt).toISOString().replace('T', ' ').slice(0, 19) + ' UTC'
+  return [author, time].filter(Boolean).join(' · ')
 }
 
 function buildTweetApiUrl(tweetUrl: string, host: string) {
@@ -462,10 +483,6 @@ function fileUrl(path: string) {
 
 async function ensureDir(path: string) {
   await fs.mkdir(path, { recursive: true })
-}
-
-function proxyHttpOptions(proxyUrl?: string) {
-  return proxyUrl ? { proxyAgent: proxyUrl } : {}
 }
 
 function gotoPage(page: any, url: string, timeout: number) {
@@ -723,62 +740,6 @@ class BrowserManager {
   }
 }
 
-function createKoishiFetch(ctx: Context, proxyUrl?: string, allowInsecureProxy = false): typeof fetch {
-  let dispatcherPromise: Promise<any> | undefined
-  const getDispatcher = () => {
-    if (!proxyUrl) return null
-    return dispatcherPromise ??= import('undici').then(({ ProxyAgent }) => new ProxyAgent({
-      uri: proxyUrl,
-      proxyTls: { rejectUnauthorized: !allowInsecureProxy },
-    }))
-  }
-  if (proxyUrl) ctx.on('dispose', async () => {
-    const dispatcher = await dispatcherPromise?.catch(() => null)
-    await dispatcher?.close()
-  })
-  return (async (input: URL | RequestInfo, init?: RequestInit) => {
-    const sourceRequest = input instanceof Request ? input : null
-    const url = sourceRequest?.url || input.toString()
-    const headers = new Headers(sourceRequest?.headers)
-    new Headers(init?.headers).forEach((value, key) => headers.set(key, value))
-    const method = init?.method || sourceRequest?.method || 'GET'
-    let body = init?.body
-    if (body === undefined && sourceRequest?.body) body = await sourceRequest.arrayBuffer()
-
-    const dispatcher = await getDispatcher()
-    if (dispatcher) {
-      // 走自己的 ProxyAgent：ctx.http 层会丢掉 csrf 头, 导致搜索接口返回空响应
-      const undici: any = await import('undici')
-      return undici.fetch(url, {
-        method,
-        headers,
-        body: body as any,
-        redirect: init?.redirect || sourceRequest?.redirect,
-        signal: init?.signal || sourceRequest?.signal,
-        dispatcher,
-      })
-    }
-
-    const response = await ctx.http(url, {
-      method: method as any,
-      headers: Object.fromEntries(headers.entries()),
-      data: body,
-      redirect: init?.redirect || sourceRequest?.redirect,
-      signal: init?.signal || sourceRequest?.signal,
-      responseType: 'arraybuffer',
-      validateStatus: () => true,
-    })
-    // @cordisjs/plugin-http 1.x 返回原生 Response，0.x 返回已解码的 data。
-    if (typeof (response as any).arrayBuffer === 'function') return response as unknown as Response
-    const responseBody = [204, 205, 304].includes(response.status) ? null : response.data
-    return new Response(responseBody, {
-      status: response.status,
-      statusText: response.statusText,
-      headers: response.headers,
-    })
-  }) as typeof fetch
-}
-
 const GOOGLE_TRANSLATE_URL = 'https://translate.googleapis.com/translate_a/single'
 const GOOGLE_TRANSLATE_MAX_CHARS = 4500
 
@@ -815,7 +776,7 @@ function extractGoogleTranslatedText(response: any): string | null {
   return translatedText || null
 }
 
-async function translateTextWithGoogle(ctx: Context, text: string, targetLang: string, log?: (message: string) => void, proxyUrl?: string): Promise<string | null> {
+async function translateTextWithGoogle(ctx: Context, text: string, targetLang: string, log?: (message: string) => void, proxyFetch?: typeof fetch): Promise<string | null> {
   if (!text) return null
   const chunks = splitTextForTranslation(text)
   const url = `${GOOGLE_TRANSLATE_URL}?client=gtx&sl=auto&tl=${encodeURIComponent(targetLang)}&dt=t&ie=UTF-8&oe=UTF-8`
@@ -826,15 +787,7 @@ async function translateTextWithGoogle(ctx: Context, text: string, targetLang: s
     for (const [index, chunk] of chunks.entries()) {
       if (chunks.length > 1) log?.(`正在翻译第 ${index + 1}/${chunks.length} 段...`)
       const body = new URLSearchParams({ q: chunk })
-      const response = parseJsonResponse(await ctx.http.post(url, body, {
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
-          'User-Agent': 'Koishi-Twitter-Fetcher',
-        },
-        responseType: 'text',
-        timeout: 15000,
-        ...proxyHttpOptions(proxyUrl),
-      }))
+      const response = parseJsonResponse(await requestText(ctx, url, proxyFetch, body))
       const translatedText = extractGoogleTranslatedText(response)
       if (!translatedText) {
         logger.warn(`[翻译] 谷歌翻译 API 第 ${index + 1}/${chunks.length} 段返回了无法解析的响应.`)
@@ -909,12 +862,13 @@ const TRANS_TARGET_MAP: Record<string, string> = {
 }
 
 function buildTranslationLabel(source: TranslationResult['source'], targetLang: string) {
+  if (source === 'grok' || source === 'fxtwitter') return `【${source === 'grok' ? 'Grok' : 'fxTwitter'} 翻译 (${targetLang})】`
   if (source === 'translator') return `【翻译 (${targetLang})】`
   if (source === 'chatluna') return `【ChatLuna 翻译 (${targetLang})】`
   return `【谷歌翻译 (${targetLang})】`
 }
 
-let TRANS_API_COOLDOWN_UNTIL = 0
+const timelineCooldown = new WeakMap<Context, number>()
 
 function isMediaTweet(tweet: any) {
   if (!tweet || typeof tweet !== 'object') return false
@@ -949,26 +903,26 @@ async function getLatestTweetUrlByApi(
   excludeRetweets: boolean,
   filterMode: TweetFilterMode,
   log?: (message: string, isWarning?: boolean) => void,
-  proxyUrl?: string,
+  proxyFetch?: typeof fetch,
 ): Promise<string | null> {
   const now = Date.now()
-  if (now < TRANS_API_COOLDOWN_UNTIL) {
-    log?.(`syndication API 处于限流冷却中（剩余 ${Math.ceil((TRANS_API_COOLDOWN_UNTIL - now) / 1000)}s），直接使用浏览器方式。`, true)
+  const until = timelineCooldown.get(ctx) || 0
+  if (now < until) {
+    log?.(`syndication API 处于限流冷却中（剩余 ${Math.ceil((until - now) / 1000)}s），跳过本轮。`, true)
     return null
   }
 
   const url = `https://syndication.twitter.com/srv/timeline-profile/screen-name/${encodeURIComponent(username)}`
   log?.(`通过 syndication timeline API 获取 @${username} 最新推文...`)
-  const http = ctx.http.extend({ headers: { 'User-Agent': 'Koishi-Twitter-Fetcher' } })
-
-  let html: any
+  let html: string
   try {
-    html = await http.get(url, { responseType: 'text', ...proxyHttpOptions(proxyUrl) })
+    html = await requestText(ctx, url, proxyFetch)
   } catch (error) {
     const status = error?.response?.status
     if (status === 429 || /Too Many Requests/i.test((error && error.message) || '')) {
-      TRANS_API_COOLDOWN_UNTIL = Date.now() + 10 * 60 * 1000
-      log?.(`syndication API 触发限流(429)，10 分钟内不再尝试，改用浏览器方式。`, true)
+      const delay = retryDelay(error, 10 * 60 * 1000)
+      timelineCooldown.set(ctx, Date.now() + delay)
+      log?.('syndication API 触发限流(429)，' + Math.ceil(delay / 1000) + ' 秒内不再尝试。', true)
       return null
     }
     throw error
@@ -1026,27 +980,29 @@ async function getLatestTweetUrlByApi(
 }
 
 /**
- * 订阅取数编排：浏览器优先，仅在浏览器彻底失败时才用受限的 API 兜底。
+ * 订阅取数编排：浏览器优先，服务缺失或取数失败时用受限的 API 兜底。
  * 浏览器是唯一能给出“账号真正最新推文”的来源（见 getLatestTweetUrlByApi 注释）。
  */
 async function getLatestTweetUrl(
   ctx: Context,
-  puppeteer: PageProvider,
+  puppeteer: PageProvider | undefined,
   username: string,
   cookie: string | undefined,
   excludeRetweets: boolean,
   filterMode: TweetFilterMode,
   log?: (message: string, isWarning?: boolean) => void,
-  proxyUrl?: string,
+  proxyFetch?: typeof fetch,
 ): Promise<string | null> {
-  try {
-    const viaBrowser = await getLatestTweetUrlByPuppeteer(puppeteer, username, cookie, excludeRetweets, filterMode, log)
-    if (viaBrowser) return viaBrowser
-    log?.('浏览器方式未取到推文，尝试 API 兜底。', true)
-  } catch (error) {
-    log?.(`浏览器方式失败，尝试 API 兜底: ${(error as Error)?.message}`, true)
+  if (puppeteer) {
+    try {
+      const viaBrowser = await getLatestTweetUrlByPuppeteer(puppeteer, username, cookie, excludeRetweets, filterMode, log)
+      if (viaBrowser) return viaBrowser
+      log?.('浏览器方式未取到推文，尝试 API 兜底。', true)
+    } catch (error) {
+      log?.(`浏览器方式失败，尝试 API 兜底: ${(error as Error)?.message}`, true)
+    }
   }
-  return await getLatestTweetUrlByApi(ctx, username, excludeRetweets, filterMode, log, proxyUrl)
+  return await getLatestTweetUrlByApi(ctx, username, excludeRetweets, filterMode, log, proxyFetch)
 }
 
 async function getLatestTweetUrlByPuppeteer(
@@ -1114,90 +1070,35 @@ async function getTweetScreenshot(puppeteer: PageProvider, url: string, cookie?:
   }
 }
 
-async function fetchTweetFromProvider(
-  ctx: Context,
-  tweetUrl: string,
-  useOriginal: boolean,
-  provider: ApiProvider,
-  log?: (message: string, isWarning?: boolean) => void,
-  proxyUrl?: string,
-): Promise<TweetData> {
-  const apiUrl = buildTweetApiUrl(tweetUrl, provider === 'fxtwitter' ? 'api.fxtwitter.com' : 'api.vxtwitter.com')
-  log?.(`使用 ${provider} API 进行解析: ${apiUrl}`)
-  const http = ctx.http.extend({ headers: { 'User-Agent': 'Koishi-Twitter-Fetcher' } })
-  const apiResponse = parseJsonResponse(await http.get(apiUrl, { responseType: 'text', ...proxyHttpOptions(proxyUrl) }))
-  log?.(`成功接收到 ${provider} API 的响应.`)
-
-  if (provider === 'fxtwitter') {
-    const tweet = apiResponse.tweet || apiResponse.data?.tweet || apiResponse.data || apiResponse || {}
-    const media: TweetMedia[] = []
-    const mediaItems = Array.isArray(tweet.media) ? tweet.media
-      : tweet.media?.all?.length ? tweet.media.all : [...(tweet.media?.photos || []), ...(tweet.media?.videos || [])]
-    for (const item of mediaItems) {
-      let mediaUrl = item.url
-      const type = item.type === 'photo' ? 'image' : inferMediaType(mediaUrl, item.type)
-      if (type === 'image') mediaUrl = normalizeTwitterImageUrl(mediaUrl, useOriginal)
-      media.push({ url: mediaUrl, type })
-    }
-    const text = String(tweet.text || tweet.raw_text?.text || '')
-    const userScreenName = tweet.author?.screen_name || tweet.user_screen_name || tweet.user?.screen_name
-    log?.(`fxtwitter 解析结果: text=${text ? 'yes' : 'no'}, media=${media.length}`)
-    return {
-      userScreenName,
-      author: tweet.author?.name,
-      text,
-      language: String(tweet.lang || tweet.language || '').trim() || undefined,
-      media,
-    }
-  }
-
-  const media: TweetMedia[] = []
-  const items = apiResponse.media_extended?.length ? apiResponse.media_extended
-    : (apiResponse.mediaURLs || []).map((url: string) => ({ url, type: inferMediaType(url) }))
-  for (const item of items) {
-    let mediaUrl = item.url
-    if (item.type === 'image' && useOriginal) {
-      mediaUrl = normalizeTwitterImageUrl(mediaUrl, true)
-    }
-    media.push({ url: mediaUrl, type: item.type === 'image' ? 'image' : inferMediaType(mediaUrl, item.type) })
-  }
-
-  return {
-    userScreenName: apiResponse.user_screen_name,
-    text: apiResponse.text || '',
-    language: String(apiResponse.lang || apiResponse.language || '').trim() || undefined,
-    media,
-  }
-}
-
-/**
- * 主用 provider 失败时自动回退到另一个，避免单点偶发超时（实测出现过 Connect Timeout 10s）导致整条解析失败。
- */
+// 正常响应只请求一次。仅在主源不可用或明确缺少内容时查询备用源。
 async function getTweetDataByApi(
-  ctx: Context,
+  readTweet: ReturnType<typeof createTweetReader>,
   tweetUrl: string,
   useOriginal: boolean,
   provider: ApiProvider,
-  log?: (message: string, isWarning?: boolean) => void,
-  proxyUrl?: string,
+  includeQuote: boolean,
+  log: (message: string, isWarning?: boolean) => void,
+  localized?: TweetData,
 ): Promise<TweetData> {
-  const order: ApiProvider[] = provider === 'fxtwitter' ? ['fxtwitter', 'vxtwitter'] : ['vxtwitter', 'fxtwitter']
-  let lastError: any = null
-  for (let i = 0; i < order.length; i++) {
-    const current = order[i]
+  const other: ApiProvider = provider === 'fxtwitter' ? 'vxtwitter' : 'fxtwitter'
+  let primary: TweetData | undefined
+  for (const source of [provider, other]) {
     try {
-      const data = await fetchTweetFromProvider(ctx, tweetUrl, useOriginal, current, log, proxyUrl)
-      // 文本与媒体都为空时视为该源没取到内容，继续尝试下一个
-      if (data && (data.text || (data.media && data.media.length > 0))) return data
-      log?.(`${current} 返回内容为空。`, true)
+      const url = buildTweetApiUrl(tweetUrl, 'api.' + source + '.com')
+      log?.(`使用 ${source} 获取推文。`)
+      const raw = source === 'fxtwitter' && localized ? localized : await readTweet(url, tweetUrl, useOriginal)
+      const data = includeQuote ? raw : { ...raw, quote: undefined, quoteUrl: undefined }
+      if (primary) return mergeApiTweets(primary, data)
+      if (!needsApiFallback(data) || source === other) return data
+      primary = data
+      log?.(`${source} 内容不完整，尝试用 ${other} 补全。`, true)
     } catch (error) {
-      lastError = error
-      log?.(`${current} 解析失败: ${(error as Error)?.message}`, true)
+      log?.(`${source} 获取失败: ${(error as Error).message}`, true)
+      if (source === other && !primary) throw error
     }
-    if (i < order.length - 1) log?.(`回退到 ${order[i + 1]} API 重试...`, true)
   }
-  if (lastError) throw lastError
-  return null
+  // 补全失败时仍交付主源已有内容，并由发送层显示缺失提示。
+  return primary
 }
 
 async function getTweetDataByBrowser(puppeteer: PageProvider, tweetUrl: string, cookie: string | undefined, useOriginal: boolean, log?: (message: string, isWarning?: boolean) => void): Promise<TweetData> {
@@ -1343,9 +1244,7 @@ async function convertVideoToGif(ffmpeg: FFmpegService, inputPath: string, outpu
     .run('file', outputPath)
 }
 
-export function apply(ctx: Context, config: Config) {
-  logger.info('Twitter Fetcher 插件已启动.')
-
+function registerSubscriptionTables(ctx: Context) {
   ctx.model.extend('twitter_subscriptions', { id: 'string', last_tweet_url: 'string' }, { primary: 'id' })
   ctx.model.extend('twitter_hashtag_states', {
     id: 'string',
@@ -1357,6 +1256,10 @@ export function apply(ctx: Context, config: Config) {
     next_retry_at: 'timestamp',
     last_error: 'text',
   }, { primary: 'id' })
+}
+
+export function apply(ctx: Context, config: Config) {
+  logger.info('Twitter Fetcher 插件已启动.')
 
   ctx.inject(['console'], (ctx) => {
     const baseDir = __dirname
@@ -1380,7 +1283,23 @@ export function apply(ctx: Context, config: Config) {
   }
 
   // ---- 代理 / 专用浏览器（只影响本插件，不碰共享的 ctx.puppeteer） ----
-  const tfProxyUrl = config.isProxy && config.proxyHost ? config.proxyHost : ''
+  const proxy = parseProxy(config.isProxy, config.proxyHost)
+  const tfProxyUrl = proxy?.href || ''
+  const pluginFetch = createKoishiFetch(ctx, proxy, config.allowInsecureProxy)
+  const proxyFetch = proxy ? pluginFetch : undefined
+  const apiFetch = config.proxyApi === false ? undefined : proxyFetch
+  if (config.enableTrends) registerTrends(ctx, {
+    zone: config.trendsTimezone,
+    limit: config.trendsCount,
+    request: signal => requestText(ctx, TRENDS_URL, apiFetch, undefined, signal),
+    warn: message => logger.warn('[热榜] ' + message),
+  })
+  const readTweet = createTweetReader(url => requestText(ctx, url, apiFetch), config.tweetCacheSeconds * 1000)
+  const sharedDownload = coalesce<{ data: Buffer, mime: string }>()
+  const sharedCard = coalesce<Buffer[]>()
+  let disposed = false
+  let reportedCardError = false
+  ctx.on('dispose', () => { disposed = true })
   const maxVideoBytes = typeof config.maxVideoMB === 'number' && config.maxVideoMB > 0 ? config.maxVideoMB * 1024 * 1024 : 0
   const getTranslator = (): any => {
     try {
@@ -1390,31 +1309,31 @@ export function apply(ctx: Context, config: Config) {
     }
   }
 
-  let tfProxyAuth: { username: string, password: string } | null = null
-  if (tfProxyUrl) {
-    try {
-      const proxyUrl = new URL(tfProxyUrl)
-      if (proxyUrl.username) {
-        tfProxyAuth = {
-          username: decodeURIComponent(proxyUrl.username),
-          password: decodeURIComponent(proxyUrl.password || ''),
-        }
-      }
-    } catch {
-      throw new Error('代理地址或认证信息格式错误')
-    }
-  }
+  const tfProxyAuth = proxy?.username ? {
+    username: decodeURIComponent(proxy.username),
+    password: decodeURIComponent(proxy.password),
+  } : null
 
   const browserManager = new BrowserManager(tfProxyUrl, tfProxyAuth, (message, isWarning) => {
     if (isWarning) logger.warn(`[代理] ${message}`)
     else if (config.logDetails) logger.info(`[代理] ${message}`)
   }, config.allowInsecureProxy)
-  const getBrowser = (): PageProvider => tfProxyUrl ? browserManager.facade() : ctx.puppeteer
+  function getBrowser(): PageProvider {
+    if (tfProxyUrl) return browserManager.facade()
+    if (!ctx.puppeteer) throw new Error('浏览器抓取和话题搜索需要启用 koishi-plugin-puppeteer 服务。')
+    return ctx.puppeteer
+  }
+  // 只有显式选择浏览器抓取或话题搜索时，才允许在没有共享服务时尝试独立浏览器。
+  const optionalBrowser = () => ctx.puppeteer || config.tweetFetchMode === 'browser' || config.mediaFetchMode === 'browser'
+    ? (tfProxyUrl ? browserManager.facade() : ctx.puppeteer) : undefined
+  if (!ctx.puppeteer && (config.showScreenshot || config.sub_showScreenshot)) {
+    logger.warn('未启用 Puppeteer，API 模式将跳过网页截图。正文图片卡片不受影响。')
+  }
+  if (config.gifMode === 'realGif' && !(ctx as any).ffmpeg) logger.warn('未启用 FFmpeg，将以 MP4 发送动图。')
   if (tfProxyUrl) {
     logger.info(`已启用代理: ${browserManager.urlWithoutAuth()}${tfProxyAuth ? ' (含认证)' : ''}，仅本插件的浏览器与请求走代理。`)
   }
   ctx.on('dispose', () => browserManager.dispose())
-  const searchFetch = createKoishiFetch(ctx, tfProxyUrl, config.allowInsecureProxy)
 
   async function getHashtagScraper() {
     if (hashtagScraper) return hashtagScraper
@@ -1440,7 +1359,8 @@ export function apply(ctx: Context, config: Config) {
         throw new Error('未能从 X 浏览器会话取得 auth_token 和 ct0，无法执行话题搜索。请确认 cookie 有效且 Puppeteer 可以正常访问 x.com。')
       }
 
-      const scraper = new Scraper({ fetch: searchFetch })
+      const { Scraper } = require('@the-convocation/twitter-scraper') as typeof import('@the-convocation/twitter-scraper')
+      const scraper = new Scraper({ fetch: pluginFetch })
       await scraper.setCookies(sessionCookies.map(cookie => {
         const attributes = [
           `${cookie.name}=${cookie.value}`,
@@ -1463,6 +1383,7 @@ export function apply(ctx: Context, config: Config) {
 
   async function searchHashtagTweets(item: CompiledHashtagSubscription, limit = item.maxPostsPerCheck) {
     const scraper = await getHashtagScraper()
+    const { SearchMode } = require('@the-convocation/twitter-scraper') as typeof import('@the-convocation/twitter-scraper')
     const tweets: Tweet[] = []
     const seenIds = new Set<string>()
     let cursor: string | undefined
@@ -1562,7 +1483,7 @@ export function apply(ctx: Context, config: Config) {
       }
     }
 
-    const viaGoogle = await translateTextWithGoogle(ctx, text, targetLang, log, tfProxyUrl)
+    const viaGoogle = await translateTextWithGoogle(ctx, text, targetLang, log, proxyFetch)
     return viaGoogle ? { text: viaGoogle, source: 'google' } : null
   }
 
@@ -1583,19 +1504,26 @@ export function apply(ctx: Context, config: Config) {
   }
 
   // @cordisjs/plugin-http 1.x 无 http.file()，直连与代理都从 HTTP 响应读取媒体。
-  async function fetchMedia(http: any, url: string, limit: number) {
+  async function fetchMedia(http: any, url: string, limit: number, avatar = false) {
     if (!['http:', 'https:'].includes(new URL(url).protocol)) throw new Error('不支持的媒体协议')
+    const timeout = avatar ? 4000 : 60000
+    const redirect = avatar ? 'error' : 'follow'
     let result: any
     try {
-      result = await http(url, {
-        method: 'GET',
-        responseType: 'stream',
-        timeout: 60000,
-        validateStatus: () => true,
-        ...proxyHttpOptions(tfProxyUrl),
-      })
+      result = proxyFetch || !http
+        ? await pluginFetch(url, {
+          method: 'GET',
+          headers: { 'User-Agent': 'Koishi-Twitter-Fetcher', 'Referer': 'https://x.com/' },
+          signal: AbortSignal.timeout(timeout), redirect,
+        })
+        : await http(url, {
+          method: 'GET',
+          responseType: 'stream',
+          timeout, redirect,
+          validateStatus: () => true,
+        })
     } catch (error) {
-      if (!tfProxyUrl) throw error
+      if (avatar || !tfProxyUrl) throw error
       logger.warn('[媒体] 代理请求失败，改用 curl 回退。')
       return curlDownload(url, limit)
     }
@@ -1636,13 +1564,19 @@ export function apply(ctx: Context, config: Config) {
       data = toBuffer(typeof result?.arrayBuffer === 'function' ? await result.arrayBuffer() : body)
     }
     validateMedia(mime, data.length, limit)
-    if (!data.length && tfProxyUrl) return curlDownload(url, limit)
+    if (!data.length && tfProxyUrl && !avatar) return curlDownload(url, limit)
     if (!data.length) throw new Error('媒体响应为空')
     return { data, mime }
   }
 
+  const renderCards = createCardRenderer(async url => {
+    const http = ctx.http?.extend({ headers: { 'User-Agent': 'Koishi-Twitter-Fetcher' } })
+    const { data } = await fetchMedia(http, url, 512 * 1024, true)
+    return data
+  })
+
   function validateMedia(mime: string | undefined, size: number, limit: number) {
-    if (limit && size > limit) throw new Error('视频超过体积上限')
+    if (limit && size > limit) throw new Error('媒体超过体积上限')
     if (mime && !/^(image\/|video\/|application\/octet-stream$)/i.test(mime)) {
       throw new Error('无效的媒体类型: ' + mime)
     }
@@ -1651,9 +1585,19 @@ export function apply(ctx: Context, config: Config) {
   function curlDownload(url: string, limit: number) {
     return new Promise<{ data: Buffer, mime: string }>((resolve, reject) => {
       const child = spawn('curl', [
-        '-fsSL', '--max-time', '60', '--proto', '=http,https', '-x', tfProxyUrl,
+        '-q', '-fsSL', '--max-time', '60', '--proto', '=http,https', '--noproxy', '',
         '-A', 'Mozilla/5.0', '-w', '%{stderr}%{content_type}', '--', url,
-      ])
+      ], {
+        env: {
+          ...process.env,
+          http_proxy: tfProxyUrl,
+          https_proxy: tfProxyUrl,
+          HTTP_PROXY: tfProxyUrl,
+          HTTPS_PROXY: tfProxyUrl,
+          no_proxy: '',
+          NO_PROXY: '',
+        },
+      })
       const chunks: Buffer[] = []
       let size = 0
       let contentType = ''
@@ -1679,14 +1623,19 @@ export function apply(ctx: Context, config: Config) {
 
   async function probeRemoteSize(url: string): Promise<number | null> {
     try {
-      const http = ctx.http.extend({ headers: { 'User-Agent': 'Koishi-Twitter-Fetcher', 'Referer': 'https://x.com/' } })
-      const res = await http(url, {
-        method: 'GET',
-        headers: { Range: 'bytes=0-0' },
-        responseType: 'stream',
-        timeout: 20000,
-        ...proxyHttpOptions(tfProxyUrl),
-      })
+      const http = ctx.http?.extend({ headers: { 'User-Agent': 'Koishi-Twitter-Fetcher', 'Referer': 'https://x.com/' } })
+      const res = proxyFetch || !http
+        ? await pluginFetch(url, {
+          method: 'GET',
+          headers: { 'User-Agent': 'Koishi-Twitter-Fetcher', 'Referer': 'https://x.com/', Range: 'bytes=0-0' },
+          signal: AbortSignal.timeout(20000),
+        })
+        : await http(url, {
+          method: 'GET',
+          headers: { Range: 'bytes=0-0' },
+          responseType: 'stream',
+          timeout: 20000,
+        })
       const body = (res as any).body ?? res.data
       await body?.cancel?.().catch(() => {})
       const range = res.headers.get('content-range')
@@ -1700,8 +1649,9 @@ export function apply(ctx: Context, config: Config) {
   }
 
   async function downloadMedia(url: string, mimeHint: string) {
-    const http = ctx.http.extend({ headers: { 'User-Agent': 'Koishi-Twitter-Fetcher', 'Referer': 'https://x.com/' } })
-    const file = await fetchMedia(http, url, mimeHint?.startsWith('video/') ? maxVideoBytes : 0)
+    const http = ctx.http?.extend({ headers: { 'User-Agent': 'Koishi-Twitter-Fetcher', 'Referer': 'https://x.com/' } })
+    const limit = mimeHint?.startsWith('video/') ? maxVideoBytes : 32 * 1024 * 1024
+    const file = await sharedDownload(url, () => fetchMedia(http, url, limit))
     const mime = file.mime && file.mime !== 'application/octet-stream' ? file.mime : mimeHint || 'application/octet-stream'
     if (mimeHint && mime.split('/')[0] !== mimeHint.split('/')[0]) throw new Error('媒体类型与预期不符')
     return { data: file.data, mime }
@@ -1793,20 +1743,35 @@ export function apply(ctx: Context, config: Config) {
     }
   }
 
-  async function loadTweetData(tweetUrl: string, useOriginal: boolean, log?: (message: string, isWarning?: boolean) => void): Promise<TweetData> {
+  async function loadTweetData(tweetUrl: string, useOriginal: boolean, log: (message: string, isWarning?: boolean) => void, fxTarget?: string): Promise<TweetData> {
     const needApi = config.tweetFetchMode === 'api' || config.mediaFetchMode === 'api'
     const needBrowser = config.tweetFetchMode === 'browser' || config.mediaFetchMode === 'browser'
-    const apiData = needApi ? await getTweetDataByApi(ctx, tweetUrl, useOriginal, config.apiProvider, log, config.proxyApi ? tfProxyUrl : '') : null
+    // The localized endpoint includes the original, media and quote. Reuse the
+    // whole response for fxTwitter. A translation outage never blocks the plain API.
+    let localized: TweetData | undefined
+    if (fxTarget) {
+      try {
+        const url = buildTweetApiUrl(tweetUrl, 'api.fxtwitter.com').replace(/\/$/, '') + '/' + encodeURIComponent(fxTarget)
+        localized = await readTweet(url, tweetUrl, useOriginal)
+      } catch {
+        log('fxTwitter 随帖译文请求失败，继续获取原文。', true)
+      }
+    }
+    const apiData = needApi ? await getTweetDataByApi(readTweet, tweetUrl, useOriginal, config.apiProvider, config.includeQuote, log, localized) : null
     const browserData = needBrowser ? await getTweetDataByBrowser(getBrowser(), tweetUrl, config.cookie, useOriginal, log) : null
     const textSource = config.tweetFetchMode === 'browser' ? browserData : apiData
     const mediaSource = config.mediaFetchMode === 'browser' ? browserData : apiData
 
     return {
+      ...apiData,
       userScreenName: textSource?.userScreenName || apiData?.userScreenName || browserData?.userScreenName,
       author: textSource?.author || browserData?.author,
       text: textSource?.text || '',
       language: textSource?.language,
+      translation: localized?.incomplete ? undefined : localized?.translation,
       media: mediaSource?.media || [],
+      incomplete: config.tweetFetchMode === 'api' && apiData?.incomplete,
+      missingMedia: config.mediaFetchMode === 'api' ? apiData?.missingMedia : 0,
     }
   }
 
@@ -1826,6 +1791,7 @@ export function apply(ctx: Context, config: Config) {
       showLink?: boolean
       showScreenshot: boolean
       sendText: boolean
+      textMode: TextMode
       sendMedia: boolean
       downloadOriginalImage?: boolean
       useForward: boolean
@@ -1838,18 +1804,20 @@ export function apply(ctx: Context, config: Config) {
     log(`开始处理推文`)
 
     const textParts: string[] = []
+    const captions: string[] = []
+    // Links and availability warnings must survive the conversion to a bitmap.
+    const keepText = (value: string) => {
+      textParts.push(value)
+      captions.push(value)
+    }
     const mediaParts: h[] = []
 
-    if (options.showLink) {
-      log('配置了推送时附带链接, 在消息头部加入推文URL.')
-      textParts.push(tweetUrl)
-    }
-
     let screenshotElement: h | null = null
-    if (options.showScreenshot) {
+    const screenshotBrowser = options.showScreenshot && (ctx.puppeteer || config.tweetFetchMode === 'browser' || config.mediaFetchMode === 'browser') && optionalBrowser()
+    if (screenshotBrowser) {
       log('开始获取推文截图.')
       try {
-        const screenshotBuffer = await getTweetScreenshot(getBrowser(), tweetUrl, config.cookie, log)
+        const screenshotBuffer = await getTweetScreenshot(screenshotBrowser, tweetUrl, config.cookie, log)
         if (screenshotBuffer) {
           screenshotElement = h.image(screenshotBuffer, 'image/png')
           log('截图成功并准备好 h.image 元素 (Buffer 模式).')
@@ -1860,12 +1828,18 @@ export function apply(ctx: Context, config: Config) {
     }
 
     try {
-      const tweetData = await loadTweetData(tweetUrl, !!options.downloadOriginalImage, log)
+      const fxTarget = options.sendText && options.enableTranslation && config.translationProvider === 'fxtwitter'
+        ? options.targetLang : undefined
+      const tweetData = await loadTweetData(tweetUrl, !!options.downloadOriginalImage, log, fxTarget)
 
-      if (!tweetData.text && !tweetData.media.length && (options.sendText || options.sendMedia)) {
+      const quote = tweetData.quote
+      if (!tweetData.text && !tweetData.media.length && !quote && !tweetData.quoteUrl && (options.sendText || options.sendMedia)) {
         throw new Error('未取得推文正文或媒体')
       }
-      if (tweetData.userScreenName) textParts.push(`用户ID: ${tweetData.userScreenName}`)
+      if (options.showLink) keepText(tweetData.url || tweetUrl)
+      const content: CardContent = { tweet: tweetData }
+      const byline = formatByline(tweetData)
+      if (byline) textParts.push(byline)
       if (options.sendText && tweetData.text) {
         textParts.push(`推文内容: ${tweetData.text}`)
         if (options.enableTranslation && options.targetLang) {
@@ -1873,8 +1847,14 @@ export function apply(ctx: Context, config: Config) {
             log(`原文语言 ${tweetData.language} 与目标语言 ${options.targetLang} 相同，已跳过翻译.`)
           } else {
             log('检测到翻译已开启.')
-            const translation = await translateText(tweetData.text, options.targetLang, log)
+            const localized = tweetData.translation
+            const translation: TranslationResult = fxTarget
+              ? localized && localized.target.toLowerCase() === fxTarget.toLowerCase() && localized.text !== tweetData.text
+                ? { text: localized.text, source: localized.provider === 'grok' ? 'grok' : 'fxtwitter' }
+                : null
+              : await translateText(tweetData.text, options.targetLang, log)
             if (translation && translation.text) {
+              content.translation = { ...translation, target: options.targetLang }
               textParts.push(`\n${buildTranslationLabel(translation.source, options.targetLang)}:\n${translation.text}`)
             } else {
               log('翻译失败或返回空内容.', true)
@@ -1883,16 +1863,41 @@ export function apply(ctx: Context, config: Config) {
         }
       }
 
+      if (options.sendText && tweetData.incomplete) keepText('⚠️ 正文可能不完整，请查看原帖。')
+      if (options.sendText && (quote || tweetData.quoteUrl)) {
+        if (quote) textParts.push('\n引用推文 · ' + formatByline(quote))
+        else keepText('引用推文（未取得正文）')
+        if (quote?.text) textParts.push(quote.text)
+        if (quote?.incomplete) keepText('⚠️ 引用正文可能不完整。')
+        const quoteUrl = quote?.url || tweetData.quoteUrl
+        if (options.showLink && quoteUrl) keepText(quoteUrl)
+      }
       if (screenshotElement) mediaParts.push(screenshotElement)
+      const wantsCards = options.sendText && (tweetData.text || quote?.text)
+        && shouldRender(options.textMode, [tweetData.text, content.translation?.text, quote?.text].join(''), config.cardThreshold)
+      const cardTask = wantsCards
+        ? sharedCard(JSON.stringify(content), () => renderCards(content)).then(pages => pages.map(png => h.image(png, 'image/png'))).catch(error => {
+          if (reportedCardError) return [] as h[]
+          reportedCardError = true
+          logger.warn('[卡片] 渲染失败，改用文字。' + (error.code === 'MODULE_NOT_FOUND' ? '请安装 @napi-rs/canvas。' : error.message))
+          return [] as h[]
+        })
+        : Promise.resolve([] as h[])
 
+      const mediaItems = [...tweetData.media, ...(quote?.media || [])]
+      const missing = options.sendMedia ? (tweetData.missingMedia || 0) + (quote?.missingMedia || 0) : 0
       let mediaFailures = 0
-      if (options.sendMedia && tweetData.media.length > 0) {
-        log(`发现 ${tweetData.media.length} 个媒体文件, 准备处理.`)
-        for (const [index, media] of tweetData.media.entries()) {
-          log(`正在处理媒体文件 ${index + 1}/${tweetData.media.length} (${media.type}) from ${media.url}`)
+      const urlElements = new Map<string, h | null>()
+      let skipped = 0
+      if (options.sendMedia && mediaItems.length > 0) {
+        log(`发现 ${mediaItems.length} 个媒体文件，准备处理。`)
+        for (const [index, media] of mediaItems.entries()) {
+          log(`正在处理媒体文件 ${index + 1}/${mediaItems.length} (${media.type})`)
           try {
-            const element = await createMediaElement(media, log)
+            if (!urlElements.has(media.url)) urlElements.set(media.url, await createMediaElement(media, log))
+            const element = urlElements.get(media.url)
             if (element) mediaParts.push(element)
+            else skipped++
           } catch (error) {
             mediaFailures++
             logger.warn(`[媒体] 媒体发送元素生成失败: ${error.message}`)
@@ -1900,8 +1905,10 @@ export function apply(ctx: Context, config: Config) {
         }
       }
 
-      if (mediaFailures) textParts.push(`⚠️ ${mediaFailures} 项媒体下载或转换失败。`)
-      const failure = mediaFailures === tweetData.media.length && mediaFailures > 0
+      if (mediaFailures) keepText(`⚠️ ${mediaFailures} 项媒体下载或转换失败。`)
+      if (missing) keepText(`⚠️ API 未提供 ${missing} 项媒体的可用地址。`)
+      if (skipped) keepText(`已按视频设置跳过 ${skipped} 项媒体。`)
+      const failure = mediaFailures + missing > 0 && mediaFailures + skipped === mediaItems.length
         ? new Error('全部媒体下载或转换失败') : undefined
       const hasText = textParts.length > 0
       const hasMedia = mediaParts.length > 0
@@ -1911,44 +1918,40 @@ export function apply(ctx: Context, config: Config) {
       }
 
       log('内容组装完毕, 准备发送.')
-      if (config.separateMediaSend) {
-        const mainParts: (string | h)[] = [textParts.join('\n'), screenshotElement].filter(Boolean)
-        const main = options.useForward && options.platform === 'onebot' && mainParts.length
-          ? h('figure', {}, mainParts)
-          : mainParts.map(part => typeof part === 'string' ? h.escape(part) : part).join('\n\n') || undefined
+      const cards = await cardTask
+      if (cards.length) log('已生成 ' + cards.length + ' 页推文图片。')
+      const textBody = textParts.join('\n')
+      const visible = cards.length ? captions.join('\n') : textBody
+      const split = (text: string) => wantsCards ? splitText(text) : text ? [text] : []
+      const inline = config.separateMediaSend ? mediaParts.filter(p => p === screenshotElement) : mediaParts
+      const media = config.separateMediaSend ? mediaParts.filter(p => p !== screenshotElement) : []
+      const parts = [...cards, ...split(visible).map(s => h.text(s)), ...inline]
+      const fallback = buildFallbackForwardBody(textBody, inline.length) || (cards.length ? textBody : '')
+      if (options.useForward && options.platform === 'onebot' && parts.length) {
+        // OneBot 在每个 message 边界才会切分节点。一个节点含多张图时 QQ 安卓只能单独打开第一张。
+        const figure = (items: h[]) => h('figure', {}, items.map(part => h('message', {}, [part])))
         return {
-          main,
-          failure,
-          media: mediaParts.filter(part => part !== screenshotElement),
+          main: figure(parts), failure, media, droppedMediaCount: inline.length,
+          fallbackText: fallback ? figure(split(fallback).map(s => h.text(s))) : undefined,
         }
       }
-
-      if (options.useForward && options.platform === 'onebot') {
-        // 合并转发里每个媒体必须各自成为一个节点(node)：
-        // adapter-onebot 的 flush() 在 type==="forward" 时会把当前累积的 children 一次性打包成【一个】node，
-        // 所以 h("figure", {}, [文本, gif1, gif2, gif3, gif4]) 实际只生成一个 node，
-        // QQ 安卓对“单节点多条媒体”只能点开第一张。用 <message> 包裹后每个媒体切分成独立 node，逐个可点。
-        const forwardNodes: (h | string)[] = []
-        const textBody = textParts.join('\n')
-        if (textBody) forwardNodes.push(h('message', {}, [textBody]))
-        for (const part of mediaParts) forwardNodes.push(h('message', {}, [part]))
-        const fallbackBody = buildFallbackForwardBody(textBody, mediaParts.length)
-        return {
-          main: h('figure', {}, forwardNodes),
-          failure,
-          fallbackText: fallbackBody ? h('figure', {}, [h('message', {}, [fallbackBody])]) : undefined,
-          droppedMediaCount: mediaParts.length,
-          media: [],
-        }
+      if (wantsCards && !cards.length && parts.length > 1) {
+        return { failure, main: parts[0], media: [...parts.slice(1), ...media] }
       }
-      const finalParts: (string | h)[] = [h.escape(textParts.join('\n')), ...mediaParts].filter(Boolean)
-      return { failure, main: finalParts.join('\n\n'), media: [] }
+      return {
+        failure, main: parts.join('\n\n') || undefined, media, droppedMediaCount: inline.length,
+        fallbackText: cards.length ? split(fallback).map(s => h.text(s)) : undefined,
+      }
     } catch (error) {
       logger.warn(`[!] 推文处理失败:`, error)
       // 手动解析保留截图与链接，自动推送由调用方决定是否重试。
+      const reason = String(error?.message || '')
+      const hint = /限流|429/.test(reason) ? '推文 API 暂时限流，请稍后再试。'
+        : /puppeteer|Chrom(e|ium)/i.test(reason) ? '浏览器模式需要 Puppeteer 和 Chromium。也可以将正文和媒体来源改为 API。'
+        : '获取推文内容失败，请稍后重试。'
       return {
         failure: error instanceof Error ? error : new Error(String(error)),
-        main: [options.showLink && tweetUrl, screenshotElement, '获取推文内容失败，请稍后重试。'].filter(Boolean).join('\n'),
+        main: [options.showLink && tweetUrl, screenshotElement, hint].filter(Boolean).join('\n'),
         media: [],
       }
     }
@@ -1963,41 +1966,49 @@ export function apply(ctx: Context, config: Config) {
         // Timeout 类错误不能降级重发：合并转发带大媒体时 NapCat 侧 60s 内没返回，
         // 但消息往往【已经投递成功】。实测超时后群里仍收到了带视频的合并转发，
         // 此时的降级重发又发了一条纯文本 —— 同一条推文在群里出现两次。
-        if (/timeout/i.test((error as Error)?.message || '')) {
-          logger.warn(`[!] 合并转发发送超时，消息可能已投递，为避免重复不再降级重发: ${(error as Error)?.message}`)
+        const detail = String(error?.message || '').replace(/https?:\/\/\S+|(?:base64[:,/]+)\S+/gi, '[已隐藏]').slice(0, 180)
+        if (/timeout|timed out|超时/i.test(detail)) {
+          logger.warn(`[!] 合并转发发送超时，消息可能已投递，为避免重复不再降级重发。${detail}`)
           return 'unknown' as const
         }
-        logger.warn(`[!] 合并转发发送失败，改为纯文本重试(丢弃 ${result.droppedMediaCount || 0} 项媒体): ${(error as Error)?.message}`)
-        await send(result.fallbackText)
+        logger.warn(`[!] 合并转发发送失败，改用文字重试（丢弃 ${result.droppedMediaCount || 0} 项媒体）。${detail}`)
+        if (Array.isArray(result.fallbackText)) {
+          for (const part of result.fallbackText) await send(part)
+        } else await send(result.fallbackText)
       }
     }
     for (const media of result.media) await send(media)
   }
 
   ctx.middleware(async (session, next) => {
-    TWEET_URL_REGEX.lastIndex = 0
-    const match = TWEET_URL_REGEX.exec(session.content)
-    if (!match) return next()
+    const tweetUrl = extractTweetLink(session.content)
+    if (!tweetUrl) return next()
 
     let statusMessage: string[] | undefined
     if (!config.silentParsing) {
-      statusMessage = await session.send(h('quote', { id: session.messageId }) + '正在解析推文链接, 请稍候...')
+      try {
+        statusMessage = await session.send(h('quote', { id: session.messageId }) + '正在解析推文链接，请稍候…')
+      } catch {
+        // Some adapters cannot send a temporary quote. Parsing is independent.
+        logger.warn('发送解析提示失败，将继续获取推文。')
+      }
     }
 
-    const messageToSend = await processTweet(match[0], {
-      showLink: false,
+    const messageToSend = await processTweet(tweetUrl, {
+      showLink: config.parse_showLink,
       showScreenshot: config.showScreenshot,
       sendText: config.sendText,
       sendMedia: config.sendMedia,
       downloadOriginalImage: config.downloadOriginalImage,
       useForward: config.useForward,
+      textMode: config.textMode,
       platform: session.platform,
       enableTranslation: config.parse_enableTranslation,
       targetLang: config.parse_targetLang,
     })
 
     try {
-      await sendProcessedTweet(message => session.bot.sendMessage(session.channelId, message), messageToSend)
+      if (!disposed) await sendProcessedTweet(message => session.bot.sendMessage(session.channelId, message), messageToSend)
     } finally {
       if (statusMessage?.[0]) await session.bot.deleteMessage(session.channelId, statusMessage[0]).catch(() => {})
     }
@@ -2147,6 +2158,7 @@ export function apply(ctx: Context, config: Config) {
                 sendMedia: config.sub_sendMedia,
                 downloadOriginalImage: config.sub_downloadOriginalImage,
                 useForward: config.sub_useForward,
+                textMode: config.sub_textMode,
                 platform: bot.platform,
                 enableTranslation: config.sub_enableTranslation,
                 targetLang: config.sub_targetLang,
@@ -2154,6 +2166,7 @@ export function apply(ctx: Context, config: Config) {
               processedTweets.set(tweetUrl, processed)
             }
             const messageToSend = await processed
+            if (disposed) return pushedPosts
             if (messageToSend.failure) throw messageToSend.failure
             const outcome = await sendProcessedTweet(message => bot.sendMessage(target.groupId, message), messageToSend)
             await markHashtagSuccess(state, tweet.id)
@@ -2191,7 +2204,9 @@ export function apply(ctx: Context, config: Config) {
     }
 
     let updatesFound = 0
-    for (const sub of config.subscriptions) {
+    const latestByFilter = new Map<string, Promise<string | null>>()
+    for (const sub of config.subscriptions || []) {
+      if (disposed) break
       if (!sub.username || !sub.groupIds || sub.groupIds.length === 0) continue
       // 推送目标：测试命令只影响当前群，定时检查推所有群。空数组表示本群未被该订阅覆盖，跳过。
       const targets = targetGroupKeys(sub.groupIds, targetGroupId)
@@ -2203,7 +2218,11 @@ export function apply(ctx: Context, config: Config) {
       try {
         const excludeRetweets = sub.excludeRetweets ?? true
         const tweetFilterMode: TweetFilterMode = sub.tweetFilterMode ?? 'all'
-        const latestTweetUrl = await getLatestTweetUrl(ctx, getBrowser(), sub.username, config.cookie, excludeRetweets, tweetFilterMode, log, tfProxyUrl)
+        const key = JSON.stringify([sub.username.toLowerCase(), excludeRetweets, tweetFilterMode])
+        if (!latestByFilter.has(key)) {
+          latestByFilter.set(key, getLatestTweetUrl(ctx, optionalBrowser(), sub.username, config.cookie, excludeRetweets, tweetFilterMode, log, proxyFetch))
+        }
+        const latestTweetUrl = await latestByFilter.get(key)
 
         if (!latestTweetUrl) {
           log('未能获取到最新推文链接, 跳过.', true)
@@ -2238,11 +2257,13 @@ export function apply(ctx: Context, config: Config) {
               sendMedia: config.sub_sendMedia,
               downloadOriginalImage: config.sub_downloadOriginalImage,
               useForward: config.sub_useForward,
+              textMode: config.sub_textMode,
               platform: bot.platform,
               enableTranslation: config.sub_enableTranslation,
               targetLang: config.sub_targetLang,
             })
 
+            if (disposed) return
             if (!isManualTrigger && messageToSend.failure) throw messageToSend.failure
             for (const { groupId, id } of pending) {
               try {
@@ -2298,7 +2319,13 @@ export function apply(ctx: Context, config: Config) {
   }
 
   if (config.enableSubscription) {
-    ctx.setInterval(() => checkAndPushUpdates(false), config.updateInterval * Time.minute)
+    if (!ctx.database) logger.warn('推文订阅需要数据库，启用数据库服务后将自动开始检查。')
+    ctx.inject(['database'], scope => {
+      registerSubscriptionTables(scope)
+      scope.setInterval(() => checkAndPushUpdates(false).catch(error => {
+        logger.warn('[订阅] 定时检查失败，将在下轮重试。', error)
+      }), config.updateInterval * Time.minute)
+    })
 
     ctx.command('测试推特用户推送 <username:string>', '测试指定用户的最新推文能否被正确获取和推送')
       .action(async ({ session }, username) => {
@@ -2306,7 +2333,7 @@ export function apply(ctx: Context, config: Config) {
         await session.send(`正在为 [${username}] 获取最新推文并模拟推送到当前会话...`)
         const log = createLogStepper(`测试:${username}`)
         try {
-          const latestTweetUrl = await getLatestTweetUrl(ctx, getBrowser(), username, config.cookie, true, 'all', log, tfProxyUrl)
+          const latestTweetUrl = await getLatestTweetUrl(ctx, optionalBrowser(), username, config.cookie, true, 'all', log, proxyFetch)
           if (!latestTweetUrl) return '无法找到该用户的最新推文链接(已排除转推).'
           await session.send(`成功获取到最新推文链接: ${latestTweetUrl}\n正在生成内容...`)
           const messageToSend = await processTweet(latestTweetUrl, {
@@ -2316,6 +2343,7 @@ export function apply(ctx: Context, config: Config) {
             sendMedia: config.sub_sendMedia,
             downloadOriginalImage: config.sub_downloadOriginalImage,
             useForward: config.sub_useForward,
+            textMode: config.sub_textMode,
             platform: session.platform,
             enableTranslation: config.sub_enableTranslation,
             targetLang: config.sub_targetLang,
@@ -2373,6 +2401,7 @@ export function apply(ctx: Context, config: Config) {
             sendMedia: config.sub_sendMedia,
             downloadOriginalImage: config.sub_downloadOriginalImage,
             useForward: config.sub_useForward,
+            textMode: config.sub_textMode,
             platform: session.platform,
             enableTranslation: config.sub_enableTranslation,
             targetLang: config.sub_targetLang,
