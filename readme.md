@@ -130,6 +130,13 @@ Linux 服务器建议安装 Noto Sans CJK 和 Noto Color Emoji。Alibaba Cloud L
     sudo dnf install google-noto-sans-cjk-fonts google-noto-emoji-color-fonts
     fc-cache -f
 
+Debian、Ubuntu 或 Docker 镜像示例
+
+    apt-get update && apt-get install -y fonts-noto-cjk fonts-noto-color-emoji fontconfig
+    fc-cache -f
+
+Windows 使用系统已安装字体，通常无需配置固定路径。插件会通过 Canvas 的字体注册表检查中日韩字体。数学粗体、花体和无衬线装饰字母属于少数系统未覆盖的 Unicode 区块时，图片卡片渲染层只将这些字母按 Unicode NFKC 规则转换为等价普通字母，原始推文数据和 Emoji 不会被替换。
+
 没有 Canvas、中文字体或正文超出 12 页上限时，插件自动回退到分段文字，原图和视频仍会发送。卡片里的网址不可点击，保留 `parse_showLink` 或 `sub_showLink` 可发送原帖链接。翻译失败不会阻塞原文。发送超时不会重发，因为平台可能已经收到了第一条。
 
 ### 4. 翻译设置

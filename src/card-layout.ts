@@ -21,7 +21,17 @@ const glyphs = (s: string) => Array.from(segmenter.segment(s), g => g.segment)
 // Skia lays out hard line breaks itself, but measureText returns only the
 // widest run. Give our paginator ownership of every hard break before measuring.
 const hardBreak = /\r\n|[\n\r\v\f\u0085\u2028\u2029]/u
-export const singleLine = (value: string) => value.split(hardBreak).join(' ').trim()
+const mathematicalAlphanumeric = /[\u{1d400}-\u{1d7ff}]/gu
+
+// Some Linux images have CJK and emoji fonts but no Mathematical Alphanumeric
+// font. NFKC maps only this decorative Unicode block back to its Latin or
+// numeric equivalent. The original TweetData remains untouched and all other
+// Unicode, including emoji, is preserved byte-for-byte.
+export function normalizeDecorativeText(value: string) {
+  return value.replace(mathematicalAlphanumeric, char => char.normalize('NFKC'))
+}
+
+export const singleLine = (value: string) => normalizeDecorativeText(value.split(hardBreak).join(' ')).trim()
 
 export function shouldRender(mode: TextMode, text: string, threshold: number) {
   return mode === 'image' || (mode === 'auto' && text.length >= threshold)
@@ -58,7 +68,7 @@ export type Page = { height: number, blocks: Block[] }
 export function wrapText(ctx: Metrics, text: string, width: number): Line[] {
   const lines: Line[] = []
   let gap = 0
-  for (const paragraph of text.split(hardBreak)) {
+  for (const paragraph of normalizeDecorativeText(text).split(hardBreak)) {
     if (!paragraph.trim()) {
       if (lines.length) gap = 24
       continue

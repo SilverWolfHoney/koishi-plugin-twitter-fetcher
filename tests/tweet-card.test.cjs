@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict')
 const test = require('node:test')
 const path = require('node:path')
+const fs = require('node:fs')
 const { buildSync } = require('esbuild')
 const { createCanvas, loadImage } = require('@napi-rs/canvas')
 function load(file) {
@@ -12,7 +13,7 @@ function load(file) {
   new Function('module', 'exports', 'require', script)(mod, mod.exports, require)
   return mod.exports
 }
-const { layout, font, wrapText, singleLine, splitText, shouldRender, BODY } = load('card-layout')
+const { layout, font, wrapText, singleLine, normalizeDecorativeText, splitText, shouldRender, BODY } = load('card-layout')
 const { createCardRenderer } = load('tweet-card')
 const pen = createCanvas(1080, 1).getContext('2d')
 const url = 'https://pbs.twimg.com/profile_images/123/sample.jpg'
@@ -38,6 +39,24 @@ test('hard breaks are resolved before measurement and pagination in all three se
   }
   assert.ok(seen.length > 30)
   assert.equal(expected.flatMap(p => p.blocks).length, 3)
+})
+
+test('normalizes only mathematical decorative letters while preserving emoji, CJK and source data', () => {
+  const original = '🚨 𝗖𝗥𝗨𝗦𝗛𝗘𝗦 𝘋𝘢𝘯𝘨𝘦𝘳𝘰𝘶𝘴 中文 日本語 한국어'
+  const rendered = normalizeDecorativeText(original)
+  assert.equal(rendered, '🚨 CRUSHES Dangerous 中文 日本語 한국어')
+  assert.equal(original, '🚨 𝗖𝗥𝗨𝗦𝗛𝗘𝗦 𝘋𝘢𝘯𝘨𝘦𝘳𝘰𝘶𝘴 中文 日本語 한국어')
+  assert.deepEqual(wrapText(pen, original, 2000).flatMap(line => line.text), [rendered])
+})
+
+test('normalizes the saved FxTwitter theaidesk sample without changing its source text', () => {
+  const source = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures/fxtwitter-theaidesk.json'), 'utf8'))
+  const raw = source.tweet.text
+  assert.match(raw, /[\u{1d400}-\u{1d7ff}]/u)
+  assert.doesNotMatch(normalizeDecorativeText(raw), /[\u{1d400}-\u{1d7ff}]/u)
+  assert.match(normalizeDecorativeText(raw), /CRUSHES/)
+  assert.match(normalizeDecorativeText(raw), /DANGEROUS/)
+  assert.match(normalizeDecorativeText(raw), /🚨/)
 })
 
 test('auto only renders at the threshold, text always stays text', () => {
