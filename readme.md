@@ -58,6 +58,9 @@
 npm install @silverwolfhoney/koishi-plugin-twitter-fetcher
 ```
 
+ChatLuna v2 手动部署优先使用完整 npm 安装包。构建入口已内置 HTTP 代理运行时（undici），不再依赖宿主恰好安装同名模块；图片卡片、浏览器等可选功能仍需相应依赖和服务。
+
+
 ### 按功能安装依赖
 
 | 功能 | 依赖 |
