@@ -1,7 +1,7 @@
 {
   "name": "@silverwolfhoney/koishi-plugin-twitter-fetcher",
   "description": "【非官方修改版】Twitter/X 解析、代理、可选图片卡片与 X 热榜",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "main": "lib/index.js",
   "typings": "lib/index.d.ts",
   "files": [

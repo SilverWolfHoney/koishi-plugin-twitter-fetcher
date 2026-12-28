@@ -1308,6 +1308,16 @@ export function apply(ctx: Context, config: Config) {
       return null
     }
   }
+  // 可选服务（ffmpeg / puppeteer / chatluna / ai / database 等）可能晚于本插件就绪。
+  // Cordis 只在插件 apply 时把已就绪的可选服务挂到 ctx 上，直接访问 ctx.<name> 可能抛
+  // "cannot get property ... without inject" 并中断整个插件的加载，因此这里动态读取。
+  const getOptionalService = (name: string): any => {
+    try {
+      return (ctx as any).get(name) ?? undefined
+    } catch {
+      return undefined
+    }
+  }
 
   const tfProxyAuth = proxy?.username ? {
     username: decodeURIComponent(proxy.username),
@@ -1320,16 +1330,26 @@ export function apply(ctx: Context, config: Config) {
   }, config.allowInsecureProxy)
   function getBrowser(): PageProvider {
     if (tfProxyUrl) return browserManager.facade()
-    if (!ctx.puppeteer) throw new Error('浏览器抓取和话题搜索需要启用 koishi-plugin-puppeteer 服务。')
-    return ctx.puppeteer
+    const puppeteer = getOptionalService('puppeteer')
+    if (!puppeteer) throw new Error('浏览器抓取和话题搜索需要启用 koishi-plugin-puppeteer 服务。')
+    return puppeteer
   }
   // 只有显式选择浏览器抓取或话题搜索时，才允许在没有共享服务时尝试独立浏览器。
-  const optionalBrowser = () => ctx.puppeteer || config.tweetFetchMode === 'browser' || config.mediaFetchMode === 'browser'
-    ? (tfProxyUrl ? browserManager.facade() : ctx.puppeteer) : undefined
-  if (!ctx.puppeteer && (config.showScreenshot || config.sub_showScreenshot)) {
+  const optionalBrowser = () => {
+    const puppeteer = getOptionalService('puppeteer')
+    return puppeteer || config.tweetFetchMode === 'browser' || config.mediaFetchMode === 'browser'
+      ? (tfProxyUrl ? browserManager.facade() : puppeteer) : undefined
+  }
+  if (!getOptionalService('puppeteer') && (config.showScreenshot || config.sub_showScreenshot)) {
     logger.warn('未启用 Puppeteer，API 模式将跳过网页截图。正文图片卡片不受影响。')
   }
-  if (config.gifMode === 'realGif' && !(ctx as any).ffmpeg) logger.warn('未启用 FFmpeg，将以 MP4 发送动图。')
+  if (config.gifMode === 'realGif') {
+    // ffmpeg 插件依赖 downloads 服务，冷启动时可能晚于本插件就绪；延迟检查，避免误报。
+    const ffmpegCheck = setTimeout(() => {
+      if (!disposed && !getOptionalService('ffmpeg')) logger.warn('未启用 FFmpeg，将以 MP4 发送动图。')
+    }, 30_000)
+    ffmpegCheck.unref?.()
+  }
   if (tfProxyUrl) {
     logger.info(`已启用代理: ${browserManager.urlWithoutAuth()}${tfProxyAuth ? ' (含认证)' : ''}，仅本插件的浏览器与请求走代理。`)
   }
@@ -1412,8 +1432,9 @@ export function apply(ctx: Context, config: Config) {
 
   async function translateTextWithChatLuna(text: string, targetLang: string, log?: (message: string) => void): Promise<string | null> {
     if (!text) return null
-    const chatluna = (ctx as any).chatluna
-    if (!(ctx as any).ai?.chat) {
+    const chatluna = getOptionalService('chatluna')
+    const ai = getOptionalService('ai')
+    if (!ai?.chat) {
       logger.warn('[翻译] 已选择 ChatLuna，但未检测到 ChatLuna v2 的 AI 服务（ctx.ai）。请安装并启用 @chatluna/ai-runtime。')
       return null
     }
@@ -1439,7 +1460,7 @@ export function apply(ctx: Context, config: Config) {
         JSON.stringify(text),
       ].join('\n')
       // ChatLuna v2（cordis）：ctx.ai.chat(model).bind().call(...) 返回流式分片
-      const bound = await (ctx as any).ai.chat(modelName).bind()
+      const bound = await ai.chat(modelName).bind()
       let raw = ''
       for await (const part of bound.call({
         messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
@@ -1813,7 +1834,7 @@ export function apply(ctx: Context, config: Config) {
     const mediaParts: h[] = []
 
     let screenshotElement: h | null = null
-    const screenshotBrowser = options.showScreenshot && (ctx.puppeteer || config.tweetFetchMode === 'browser' || config.mediaFetchMode === 'browser') && optionalBrowser()
+    const screenshotBrowser = options.showScreenshot && (getOptionalService('puppeteer') || config.tweetFetchMode === 'browser' || config.mediaFetchMode === 'browser') && optionalBrowser()
     if (screenshotBrowser) {
       log('开始获取推文截图.')
       try {
@@ -2028,7 +2049,9 @@ export function apply(ctx: Context, config: Config) {
   }
 
   async function saveHashtagState(state: HashtagState) {
-    await ctx.database.upsert('twitter_hashtag_states', [state])
+    const database = getOptionalService('database')
+    if (!database) return
+    await database.upsert('twitter_hashtag_states', [state])
   }
 
   async function markHashtagFailure(state: HashtagState, error: unknown) {
@@ -2056,9 +2079,11 @@ export function apply(ctx: Context, config: Config) {
 
   async function syncHashtagStates(items: CompiledHashtagSubscription[]) {
     const activeIds = new Set(items.flatMap(item => item.targets.map(target => hashtagStateId(item.queryKey, target.groupId))))
-    const states = await ctx.database.get('twitter_hashtag_states', {})
+    const database = getOptionalService('database')
+    if (!database) return new Map()
+    const states = await database.get('twitter_hashtag_states', {})
     for (const state of states) {
-      if (!activeIds.has(state.id)) await ctx.database.remove('twitter_hashtag_states', { id: state.id })
+      if (!activeIds.has(state.id)) await database.remove('twitter_hashtag_states', { id: state.id })
     }
     return new Map(states.filter(state => activeIds.has(state.id)).map(state => [state.id, state]))
   }
@@ -2193,6 +2218,11 @@ export function apply(ctx: Context, config: Config) {
 
   async function performSubscriptionCheck(isManualTrigger = false, targetGroupId: string | null = null) {
     if (!config.enableSubscription) return
+    const database = getOptionalService('database')
+    if (!database) {
+      logger.warn('[订阅] 数据库服务尚未就绪，跳过本轮检查。')
+      return isManualTrigger ? '数据库服务尚未就绪，请稍后再试。' : undefined
+    }
 
     if (config.logDetails) logger.info('[订阅] 开始新一轮更新检查...')
     const botKey = `${config.platform}:${config.selfId}`
@@ -2228,7 +2258,7 @@ export function apply(ctx: Context, config: Config) {
           log('未能获取到最新推文链接, 跳过.', true)
         } else {
           // 旧版只有用户名级水位。仅作为未迁移目标的起点，避免升级首轮重发。
-          const legacy = isManualTrigger ? [] : await ctx.database.get('twitter_subscriptions', { id: sub.username })
+          const legacy = isManualTrigger ? [] : await database.get('twitter_subscriptions', { id: sub.username })
           const latestId = extractTweetId(latestTweetUrl)
           const pending: { groupId: string, id: string }[] = []
           for (const groupId of new Set(targets)) {
@@ -2236,7 +2266,7 @@ export function apply(ctx: Context, config: Config) {
               botKey, sub.username.toLowerCase(), groupId, tweetFilterMode, excludeRetweets,
             ])).digest('hex')
             if (!isManualTrigger) {
-              const [record] = await ctx.database.get('twitter_subscriptions', { id })
+              const [record] = await database.get('twitter_subscriptions', { id })
               const lastUrl = (record || legacy[0])?.last_tweet_url
               const lastId = lastUrl && extractTweetId(lastUrl)
               // 转推可能指向更早的原帖，允许转推时不能按原帖 ID 判定先后。
@@ -2271,7 +2301,7 @@ export function apply(ctx: Context, config: Config) {
                 // Timeout 可能已经送达，保留不重发策略，但不能计为确认成功。
                 if (outcome === 'unknown') logger.warn(`[订阅] 群 [${groupId}] 投递结果未知，不自动重发。`)
                 if (!isManualTrigger) {
-                  await ctx.database.upsert('twitter_subscriptions', [{ id, last_tweet_url: latestTweetUrl }])
+                  await database.upsert('twitter_subscriptions', [{ id, last_tweet_url: latestTweetUrl }])
                 }
               } catch (error) {
                 logger.warn(`[订阅] 向群 [${groupId}] 推送 [${sub.username}] 的推文失败:`, error)
@@ -2319,7 +2349,7 @@ export function apply(ctx: Context, config: Config) {
   }
 
   if (config.enableSubscription) {
-    if (!ctx.database) logger.warn('推文订阅需要数据库，启用数据库服务后将自动开始检查。')
+    if (!getOptionalService('database')) logger.warn('推文订阅需要数据库，启用数据库服务后将自动开始检查。')
     ctx.inject(['database'], scope => {
       registerSubscriptionTables(scope)
       scope.setInterval(() => checkAndPushUpdates(false).catch(error => {

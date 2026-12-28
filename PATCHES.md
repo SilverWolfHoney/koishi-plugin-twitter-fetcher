@@ -1,6 +1,10 @@
 # 修改记录（相对上游 `koishi-plugin-twitter-fetcher` 2.1.2）
 
-## 未发布：HTTP 运行时依赖修复
+## 可选服务冷启动修复（1.2.2）
+
+- 修复 ChatLuna v2 / cordis 冷启动时报 `cannot get property "ffmpeg" without inject` 导致整个插件加载中断的问题：`apply` 阶段与各功能改用 `ctx.get()` 动态获取 `ffmpeg` / `puppeteer` / `chatluna` / `ai` / `database` 等可选服务，不再依赖插件加载瞬间的服务快照；缺少服务时订阅检查、翻译、浏览器等按功能安全降级。FFmpeg 可用性检查延迟到启动稳定后执行，避免冷启动瞬间误报，并补充对应回归测试。
+
+## HTTP 运行时依赖修复（1.2.2）
 
 - 将 undici 纳入插件构建，修复 ChatLuna v2 独立加载入口时的模块缺失，避免启动失败导致所有推文无响应。保留 npm 依赖声明与许可证；新增拒绝外部 undici 加载的本地 CONNECT 代理回归测试。
 
@@ -32,7 +36,7 @@
 - 上游仓库：<https://github.com/WhiteBr1ck/koishi-plugin-twitter-fetcher>
 - 基线版本：`2.1.2`（commit `43f6b26`）
 - 许可证：MIT（与上游一致，见 [LICENSE](./LICENSE)）
-- 本修改版：`@silverwolfhoney/koishi-plugin-twitter-fetcher@1.2.1`
+- 本修改版：`@silverwolfhoney/koishi-plugin-twitter-fetcher@1.2.2`
 
 本修改版保留上游 2.1.2 的全部功能（话题标签订阅、ChatLuna 模型翻译、订阅去重与逐群投递跟踪、Google 翻译分段），
 在此基础上叠加了一批针对国内网络环境与 NapCat/QQ 场景的修复。以下按功能列出。

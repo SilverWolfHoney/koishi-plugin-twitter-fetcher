@@ -68,6 +68,7 @@ function setup(options = {}, noCanvas = false) {
       },
       async upsert(table, [row]) { (state.rows[table] ??= {})[row.id] = { ...row } },
     },
+    get(name) { return ctx[name] },
   }
   plugin.apply(ctx, plugin.Config({
     enableSubscription: true, platform: 'onebot', selfId: '1', cookie: 'test',
