@@ -1,5 +1,9 @@
 # 修改记录（相对上游 `koishi-plugin-twitter-fetcher` 2.1.2）
 
+## 数学装饰字母渲染修复（1.2.1）
+
+- 图片卡片渲染层仅对 Unicode 数学字母数字符号区块（U+1D400–U+1D7FF）执行 NFKC 归一化，避免缺少数学字体的环境显示豆腐块；原始推文文本和 Emoji、中文、日文、韩文均保持不变。新增离线回归样例。
+
 ## 可选推文卡片（1.2.0）
 
 - 新增手动解析 `textMode` 和订阅 `sub_textMode`，两者均默认使用文字。可始终输出 PNG 卡片，也可以只在正文、译文和引用合计达到 `cardThreshold` 时转成卡片。
@@ -24,7 +28,7 @@
 - 上游仓库：<https://github.com/WhiteBr1ck/koishi-plugin-twitter-fetcher>
 - 基线版本：`2.1.2`（commit `43f6b26`）
 - 许可证：MIT（与上游一致，见 [LICENSE](./LICENSE)）
-- 本修改版：`@silverwolfhoney/koishi-plugin-twitter-fetcher@1.2.0`
+- 本修改版：`@silverwolfhoney/koishi-plugin-twitter-fetcher@1.2.1`
 
 本修改版保留上游 2.1.2 的全部功能（话题标签订阅、ChatLuna 模型翻译、订阅去重与逐群投递跟踪、Google 翻译分段），
 在此基础上叠加了一批针对国内网络环境与 NapCat/QQ 场景的修复。以下按功能列出。
